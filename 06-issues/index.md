@@ -190,6 +190,18 @@ Ship the CLI, test stack, diagnostics, security, benchmarks, and alpha evidence.
 | [TN-117](tn-117-implement-inspector-frame-timeline-transaction-viewer-and-diagnostics-export.md) | P1 | TN-039, TN-048, TN-054, TN-089, TN-108 | Implement inspector, frame timeline, transaction viewer, and diagnostics export |
 | [TN-118](tn-118-close-public-alpha-release-gate.md) | P0 | TN-104, TN-105, TN-106, TN-107, TN-108, TN-109, TN-110, TN-111, TN-112, TN-113, TN-114, TN-115, TN-116, TN-117 | Close public alpha release gate |
 
+## Authoring loop and host accessibility (2026-12-03)
+
+Two defects/features found by running a freshly installed app on a
+device, filed after the work was done so the patch has an issue home.
+TN-203 is the fix a first tap requires; TN-204 is the single-command
+developer loop that builds on it.
+
+| Issue | Priority | Depends on | Title |
+| --- | --- | --- | --- |
+| [TN-203](tn-203-android-accessibility-tree-and-tap-crash.md) | P0 | TN-179, TN-180 | Android accessibility tree reachable from the window, and no crash on taps without a service |
+| [TN-204](tn-204-tenun-run-android-command-and-cli-executable.md) | P0 | TN-106, TN-133, TN-203 | `tenun run android` — one authored screen to an installed app, plus the `tenun` executable |
+
 ## M7 — Pilot, stabilization, and beta
 
 Validate the framework in a real application and freeze a credible beta surface.
