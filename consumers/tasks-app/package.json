@@ -21,10 +21,12 @@
     "@tenunjs/widgets": "file:vendor/tenunjs-widgets-0.1.0.tgz"
   },
   "devDependencies": {
+    "@tenunjs/cli": "file:vendor/tenunjs-cli-0.1.0.tgz",
     "@types/bun": "1.4.1",
     "typescript": "7.0.2"
   },
   "resolutions": {
+    "@tenunjs/cli": "file:vendor/tenunjs-cli-0.1.0.tgz",
     "@tenunjs/core": "file:vendor/tenunjs-core-0.1.0.tgz",
     "@tenunjs/jsx-runtime": "file:vendor/tenunjs-jsx-runtime-0.1.0.tgz",
     "@tenunjs/navigation": "file:vendor/tenunjs-navigation-0.1.0.tgz",

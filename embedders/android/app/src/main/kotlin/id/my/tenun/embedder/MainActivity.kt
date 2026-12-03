@@ -158,7 +158,14 @@ class MainActivity : Activity() {
         }
 
         // First scene from boot is on screen (surface attach synced it).
-        if (engine?.getLatestScene()?.isNotEmpty() == true) trialHealth.onSceneCommitted()
+        val bootScene = engine?.getLatestScene()
+        if (bootScene?.isNotEmpty() == true) {
+            trialHealth.onSceneCommitted()
+            // The one boot marker external tooling waits on: it proves the
+            // packaged bundle evaluated AND produced a display-list scene,
+            // not merely that the activity started.
+            Log.i(TAG, "booted bundle: $lastBootCorrelation, scene ${bootScene.length} bytes")
+        }
 
         if (devServerUrl != null) {
             Log.i(TAG, "dev hot reload enabled against $devServerUrl")

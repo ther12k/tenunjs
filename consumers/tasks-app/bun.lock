@@ -12,12 +12,14 @@
         "@tenunjs/widgets": "file:vendor/tenunjs-widgets-0.1.0.tgz",
       },
       "devDependencies": {
+        "@tenunjs/cli": "file:vendor/tenunjs-cli-0.1.0.tgz",
         "@types/bun": "1.4.1",
         "typescript": "7.0.2",
       },
     },
   },
   "overrides": {
+    "@tenunjs/cli": "file:vendor/tenunjs-cli-0.1.0.tgz",
     "@tenunjs/core": "file:vendor/tenunjs-core-0.1.0.tgz",
     "@tenunjs/jsx-runtime": "file:vendor/tenunjs-jsx-runtime-0.1.0.tgz",
     "@tenunjs/navigation": "file:vendor/tenunjs-navigation-0.1.0.tgz",
@@ -25,6 +27,8 @@
     "@tenunjs/widgets": "file:vendor/tenunjs-widgets-0.1.0.tgz",
   },
   "packages": {
+    "@tenunjs/cli": ["@tenunjs/cli@vendor/tenunjs-cli-0.1.0.tgz", { "dependencies": { "@tenunjs/protocol": "0.1.0", "typescript": "7.0.2" }, "bin": { "tenun": "bin/tenun.ts" } }, "sha512-iPMsH4gTPt5dB6brv5rWCbXSTxOZQZLlp9EMVXYipmWE3TR20XLLZlIMv/yGxIkM5Pzjizxh4YM80VOUcIFuaw=="],
+
     "@tenunjs/core": ["@tenunjs/core@vendor/tenunjs-core-0.1.0.tgz", { "dependencies": { "@tenunjs/jsx-runtime": "0.1.0", "@tenunjs/protocol": "0.1.0" } }, "sha512-KPRToesXSu/YBG35En9nfwBWjI/BiA2IqC/xs+ETCR+UL/xoKga1P5Ew/pah9DWNrb24/Zn5RilsWSzIuok4yQ=="],
 
     "@tenunjs/jsx-runtime": ["@tenunjs/jsx-runtime@vendor/tenunjs-jsx-runtime-0.1.0.tgz", { "dependencies": { "@tenunjs/protocol": "0.1.0" } }, "sha512-4Xauc45m8B+h7+9XFrAMH2ggk1KCzGCRTKJWZ9gu+0uGfuzlde5ZqV1/pKyMLD7cm7eVskWu/kQamXup5cmArw=="],

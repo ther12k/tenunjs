@@ -28,6 +28,7 @@
     "verify": "bun run verify:ts && bun run verify:rust && bun run verify:abi && bun run verify:probe && bun run verify:android && bun run verify:manifest && bun run verify:evidence"
   },
   "devDependencies": {
+    "@tenunjs/cli": "workspace:*",
     "@types/bun": "1.4.1",
     "typescript": "7.0.2"
   }

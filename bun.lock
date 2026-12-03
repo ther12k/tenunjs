@@ -5,6 +5,7 @@
     "": {
       "name": "tenunjs-monorepo",
       "devDependencies": {
+        "@tenunjs/cli": "workspace:*",
         "@types/bun": "1.4.1",
         "typescript": "7.0.2",
       },
@@ -233,6 +234,9 @@
     "packages/cli": {
       "name": "@tenunjs/cli",
       "version": "0.1.0",
+      "bin": {
+        "tenun": "bin/tenun.ts",
+      },
       "dependencies": {
         "@tenunjs/protocol": "workspace:*",
         "typescript": "7.0.2",

@@ -2,11 +2,12 @@
 # External-consumer rehearsal (see 04-api/external-consumer-guide.md).
 #
 # Rehearses the documented developer workflow from a clean checkout:
-# pack the five runtime packages into private tarballs, scaffold the
-# committed fixture (consumers/tasks-app) into a fresh temporary
-# directory, install from the tarballs only, type-check both automatic
-# JSX transforms, build both transforms, assert both JSX runtime
-# subpaths expose real functions, and assert the fixture never imports
+# pack the five runtime packages and the CLI into private tarballs,
+# scaffold the committed fixture (consumers/tasks-app) into a fresh
+# temporary directory, install from the tarballs only, type-check both
+# automatic JSX transforms, build both transforms, assert both JSX runtime
+# subpaths expose real functions, bundle the fixture's screen with the
+# installed `tenun` executable, and assert the fixture never imports
 # repository-relative paths (the independence boundary).
 set -euo pipefail
 
@@ -17,7 +18,7 @@ trap 'rm -rf "$WORK"' EXIT
 
 echo "== consumer rehearsal: packing packages =="
 mkdir -p "$WORK/app/vendor"
-for p in protocol jsx-runtime core widgets navigation; do
+for p in protocol jsx-runtime core widgets navigation cli; do
   (cd "$REPO_ROOT/packages/$p" && bun pm pack >/dev/null)
 done
 mv "$REPO_ROOT"/packages/*/tenunjs-*.tgz "$WORK/app/vendor/"
@@ -47,7 +48,7 @@ bun install
 # vendored tarball (bun.lock records file: paths for tarball installs;
 # it carries no registry URLs at all, so absence-of-URL greps prove
 # nothing).
-for pkg in core jsx-runtime navigation protocol widgets; do
+for pkg in cli core jsx-runtime navigation protocol widgets; do
   if ! grep -q "\"@tenunjs/$pkg\": \"file:vendor/tenunjs-$pkg-[0-9.]*\.tgz\"" bun.lock; then
     echo "CONSUMER-REHEARSAL-FAILURE: @tenunjs/$pkg is not resolved from a vendored tarball in bun.lock"
     exit 1
@@ -71,6 +72,23 @@ fi
 
 echo "== consumer rehearsal: JSX runtime subpath check =="
 bun run check:runtimes
+
+echo "== consumer rehearsal: one command from an authored screen (tenun run android) =="
+# `@tenunjs/cli` ships the `tenun` executable. From this tarball-only
+# install it bundles ONE authored screen (a default export of defineScreen
+# plus a theme) through the host wrapper it generates — no monorepo import
+# and no host wiring written by the author. --bundle-only touches no APK or
+# device; the command itself smoke-runs the bundle (it must install the
+# dispatch entry point and commit a display-list scene) or it fails.
+RUN_OUT="$(bun run tenun run android --bundle-only --entry src/main.screen.tsx)" || {
+  echo "CONSUMER-REHEARSAL-FAILURE: tenun run android --bundle-only failed"; echo "$RUN_OUT"; exit 1; }
+echo "$RUN_OUT"
+test -s dist/android/tenun_app.js || {
+  echo "CONSUMER-REHEARSAL-FAILURE: dist/android/tenun_app.js was not produced"; exit 1; }
+echo "$RUN_OUT" | grep -q "scene [1-9][0-9]* bytes" || {
+  echo "CONSUMER-REHEARSAL-FAILURE: the command reported no committed scene"; exit 1; }
+grep -q "__tenun_dispatch_action" dist/android/tenun_app.js || {
+  echo "CONSUMER-REHEARSAL-FAILURE: the bundle does not install the host entry point"; exit 1; }
 
 echo "== consumer rehearsal: scene production through the public lowering (TN-133) =="
 # The external fixture must produce a host-consumable scene using only
@@ -130,4 +148,4 @@ MOD_OUT="$(bun run check:host -- --modified)" || {
 echo "$MOD_OUT" | grep -q "HOST-CONTRACT-OK (application-only variant)" || {
   echo "CONSUMER-REHEARSAL-FAILURE: modified variant did not pass"; echo "$MOD_OUT"; exit 1; }
 
-echo "CONSUMER REHEARSAL PASS (install, author, both JSX transforms, runtime subpaths, host-contract execution, application-only change, independence guard)"
+echo "CONSUMER REHEARSAL PASS (install, author, both JSX transforms, runtime subpaths, tenun run android bundle, host-contract execution, application-only change, independence guard)"

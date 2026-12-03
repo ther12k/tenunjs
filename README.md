@@ -86,6 +86,16 @@ cd embedders/android
 ./gradlew :app:assembleDebug
 ```
 
+One authored TSX screen goes from source to a running app with a single
+command ([the run loop](embedders/android/README.md#one-command-for-an-authored-tsx-screen-tenun-run-android)):
+
+```sh
+# First run: build the host, inject, install, launch, prove the boot.
+bun run tenun run android --host-project embedders/android --serial <adb-serial> --project path/to/app
+# Later runs on the same device: same command plus --replace.
+# No device at all: --bundle-only builds and smoke-runs the bundle.
+```
+
 ### The headline demo — Day Plan
 
 [Day Plan](examples/framework-feel/README.md) is the end-to-end
