@@ -16,8 +16,8 @@ depends_on:
 
 ## Status note (2026-12-03)
 
-Implemented on `feat/android-run-command` (`24448d1`), stacked on
-TN-203's `1076f1b` — a fresh install crashes on its first tap without
+Implemented on `feat/android-run-command` (`893fdf0`), stacked on
+TN-203's `bd28265` — a fresh install crashes on its first tap without
 that fix, so the two land together. Filed after the fact.
 
 ## Required outcome
@@ -76,7 +76,7 @@ Gradle edits, or manual adb steps.
 
 ## Evidence
 
-- Commit `24448d1`; 25 files, +2704/−19.
+- Commit `893fdf0`; 25 files, +2704/−19.
 - 929 Bun tests / 0 fail, typecheck, manifest, consumer rehearsal,
   frozen install; Kotlin JVM tests and device-test compilation pass.
 - Real-tool publish probe: the Gradle host APK is 16 KB-aligned, the

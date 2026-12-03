@@ -15,8 +15,8 @@ depends_on:
 
 ## Status note (2026-12-03)
 
-Implemented on `fix/android-accessibility-tree` (`1076f1b`), stacked
-under `feat/android-run-command` (`24448d1`). Filed after the fact: the
+Implemented on `fix/android-accessibility-tree` (`bd28265`), stacked
+under `feat/android-run-command` (`893fdf0`). Filed after the fact: the
 defects surfaced while verifying the new developer loop on a device and
 no open issue covered them (TN-180 and TN-186 are closed and are not
 their declared scope).
@@ -76,7 +76,7 @@ a broken JS handler could satisfy the interaction check.
 
 ## Evidence
 
-- Commit `1076f1b`; four files, +190/−31.
+- Commit `bd28265`; four files, +190/−31.
 - `:app:testDebugUnitTest` and `:app:compileDebugAndroidTestKotlin` pass.
 - Device (Instabox `android-box`, Redroid 14 / API 34): with the app
   freshly installed, `uiautomator` reads `AUTHORED APP V2` / `Tap me` /

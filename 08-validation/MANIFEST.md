@@ -313,8 +313,8 @@ status: accepted
 | 06-issues/tn-200-linux-platform-tags.md | d6fe17ab69e9430564dc550ac7122b01a09ec6425d00d707e8422b036da646bd |
 | 06-issues/tn-201-mpris-media-capability.md | 51fc2d30bf287504f7db781f668afec530a137a172a5ebe4c557e03bb20c30f3 |
 | 06-issues/tn-202-linux-embedder.md | 0e057fcb6de173986877d009a16f112f7189fe36ed4695fdeb647e76f9fb18ed |
-| 06-issues/tn-203-android-accessibility-tree-and-tap-crash.md | 6a9eb66be6183a7100d89029b10a9915fe739f97e20d161fc05b7a874ad93bbe |
-| 06-issues/tn-204-tenun-run-android-command-and-cli-executable.md | 95cf16919720ef8975f9fbfaf0142ff644bb26931a7780dffa8f3ca852a67e14 |
+| 06-issues/tn-203-android-accessibility-tree-and-tap-crash.md | e4ebf5db67822dc1d7e6fe0b3d915be26fd1968dee296f976e9652a4c64c0e77 |
+| 06-issues/tn-204-tenun-run-android-command-and-cli-executable.md | 00ec241ceb2266353679071c66cab54579e08d21ccc3142c99133c9447c6ae43 |
 | 07-agent/agent-execution-protocol.md | 2cab647a3c3b0e30bd8219845c7cbd0d63a6406786c2f35a9d5a94f3319f2b22 |
 | 07-agent/evidence-packet-template.md | fae643c417903e52b95b8850e790f2b976960de3109652deaf6501a824580741 |
 | 07-agent/multi-agent-coordination.md | 756564f12a87a4737d72c4f8c1798e2e0dcb8aea616334cc3973eeba17838cb7 |
