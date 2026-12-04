@@ -244,9 +244,10 @@ installed):
   one rename only after `apksigner verify` passes, so a failed run leaves
   the previous output untouched. Native libraries stay 16 KB page-aligned
   (`zipalign -P 16`, verified after alignment; a build-tools too old for
-  `-P` says so instead of silently producing a 4 KB-only APK). "Launched"
-  requires the boot marker of the process the run started
-  (`logcat --pid`), and only the packaged assignment of a bundle counts —
+  `-P` fails the run instead of producing a 4 KB-only APK). "Launched"
+  requires the boot marker of the process the run started, with a
+  committed scene (`logcat --pid`); and only the packaged assignment of
+  a bundle counts —
   a stored/activated OTA bundle is a different boot.
 - Device runs need `ANDROID_HOME` (platform-tools and build-tools),
   `zip`/`unzip`, the debug keystore, and `--serial` plus exactly one of

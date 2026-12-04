@@ -93,6 +93,16 @@ describe("tenun — dispatch and exit codes", () => {
     expect(result.stdout).toBe("");
   });
 
+  test("a name inherited from Object.prototype is still an unknown command", async () => {
+    // `registry[name]` would find these on the prototype chain.
+    for (const name of ["constructor", "toString", "valueOf", "hasOwnProperty", "__proto__"]) {
+      const result = await tenun([name]);
+      expect(result.code, name).toBe(EXIT_USAGE);
+      expect(result.stderr, name).toContain(`unknown command "${name}"`);
+      expect(result.stderr, name).not.toContain("TypeError");
+    }
+  });
+
   test("a failure no command owns returns 1 and keeps its stack on stderr", async () => {
     const registry: Record<string, CliCommand> = {
       explode: {

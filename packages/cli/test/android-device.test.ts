@@ -322,6 +322,26 @@ describe("tenun run android — the device stages, scripted", () => {
     }
   }, 120_000);
 
+  test("the engine's '{}' answer (a 2-byte 'scene') is not a boot", async () => {
+    const fixture = await deviceFixture();
+    const { root, cleanup } = await makeProject();
+    try {
+      // A process that evaluated the bundle but committed nothing logs the
+      // marker with the engine's no-scene answer. Hosts built before the
+      // fix still do, so the CLI must not accept it.
+      const device = fakeDevice(fixture.tools, (call) =>
+        call.args[2] === "logcat"
+          ? { ...OK, stdout: "I/TenunMainActivity: booted bundle: packaged, scene 2 bytes\n" }
+          : undefined
+      );
+      const failure = await runAndroid(optionsFor(root, fixture, device.runner)).catch((error: unknown) => error);
+      expect(failure).toMatchObject({ code: "TJ_ERR_RUN_BOOT" });
+    } finally {
+      await cleanup();
+      await fixture.cleanup();
+    }
+  }, 120_000);
+
   test("the marker accepts only the packaged bundle's boot", () => {
     expect(BOOT_MARKER.exec("I/TenunMainActivity: booted bundle: packaged, scene 4821 bytes")?.[1]).toBe("4821");
     expect(BOOT_MARKER.test("I/TenunMainActivity: booted bundle: activated-v3, scene 4821 bytes")).toBe(false);
@@ -329,24 +349,29 @@ describe("tenun run android — the device stages, scripted", () => {
     expect(BOOT_MARKER.test("I/TenunMainActivity: activity started")).toBe(false);
   });
 
-  test("an older zipalign falls back to 4 KB, says so, and skips the 16 KB check", async () => {
+  test("a zipalign without '-P' is refused: nothing is aligned, signed, or published", async () => {
     const fixture = await deviceFixture();
     const { root, cleanup } = await makeProject();
     try {
+      const distAndroid = join(root, "dist", "android");
+      const outApk = join(distAndroid, "app-debug.apk");
+      await mkdir(distAndroid, { recursive: true });
+      await writeFile(outApk, "previous-output");
       const device = fakeDevice(fixture.tools, (call) =>
         call.command === fixture.tools.zipalign && call.args[0] === "-c"
           ? failed("zipalign: invalid option -- 'P'\nERROR: unknown flag -?\nUsage: zipalign")
           : undefined
       );
-      const lines: string[] = [];
-      await runAndroid({ ...optionsFor(root, fixture, device.runner), log: (line) => lines.push(line) });
-      const zipalignCalls = device.calls.filter((call) => call.command === fixture.tools.zipalign);
-      expect(zipalignCalls.map((call) => call.args.slice(0, 3))).toEqual([
-        ["-c", "-P", "16"],
-        ["-f", "-p", "4"],
-      ]);
-      expect(zipalignCalls[0]!.args[3]).toBe("4");
-      expect(lines.join("\n")).toContain("cannot 16 KB-align native libraries");
+      const failure = await runAndroid(optionsFor(root, fixture, device.runner)).catch((error: unknown) => error);
+      expect((failure as AndroidRunError).code).toBe("TJ_ERR_RUN_TOOL");
+      expect((failure as Error).message).toContain("cannot 16 KB-align native libraries");
+      // The message names the tool, so the developer knows which SDK to update.
+      expect((failure as Error).message).toContain(fixture.tools.zipalign);
+      // The support probe is the only zipalign call; the 4 KB path is gone.
+      expect(device.trace().filter((step) => step.startsWith("zipalign"))).toEqual(["zipalign check -P 16 4"]);
+      expect(device.trace()).not.toContain("apksigner sign");
+      expect(await readFile(outApk, "utf8")).toBe("previous-output");
+      expect(await scratchLeft(distAndroid)).toEqual([]);
     } finally {
       await cleanup();
       await fixture.cleanup();

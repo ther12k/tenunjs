@@ -158,8 +158,10 @@ class MainActivity : Activity() {
         }
 
         // First scene from boot is on screen (surface attach synced it).
+        // "{}" is the engine's answer when nothing was committed: not a
+        // scene, so it must satisfy neither the marker nor trial health.
         val bootScene = engine?.getLatestScene()
-        if (bootScene?.isNotEmpty() == true) {
+        if (bootScene != null && isCommittedScene(bootScene)) {
             trialHealth.onSceneCommitted()
             // The one boot marker external tooling waits on: it proves the
             // packaged bundle evaluated AND produced a display-list scene,
@@ -1007,5 +1009,13 @@ class MainActivity : Activity() {
             val known = lastHash ?: bootSha ?: return false
             return known != serverHash
         }
+
+        /**
+         * Whether a process's latest scene is a scene at all. The engine
+         * answers "{}" when nothing was committed, and that answer must
+         * satisfy neither the boot marker (TN-204) nor trial health.
+         */
+        internal fun isCommittedScene(scene: String?): Boolean =
+            !scene.isNullOrEmpty() && scene != "{}"
     }
 }

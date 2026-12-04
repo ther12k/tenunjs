@@ -76,7 +76,9 @@ export async function main(
     io.stdout(`tenun v${CLI_VERSION}`);
     return EXIT_OK;
   }
-  const command = registry[name];
+  // Own properties only: `registry["constructor"]` would otherwise answer
+  // with an inherited function and fail as a crash, not a usage error.
+  const command = Object.hasOwn(registry, name) ? registry[name] : undefined;
   if (!command) {
     io.stderr(`unknown command "${name}"\n\n${USAGE}`);
     return EXIT_USAGE;

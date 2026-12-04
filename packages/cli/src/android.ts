@@ -14,8 +14,8 @@
  * the host's boot marker, so "Status: ok" alone can never be reported as
  * "your app is running".
  *
- * Stages, in order — every check that can fail runs before the first slow
- * or destructive step:
+ * Stages, in order — every check that does not need the built host APK
+ * runs before the first slow or destructive step:
  *   1. arguments, platform, entry module
  *   2. (device run) tools, keystore, Gradle wrapper, output/host collision,
  *      device state
@@ -41,9 +41,10 @@
  *    unknown existing installation is never silently overwritten — and a
  *    failed package listing stops the run instead of skipping that check.
  *  - Native libraries stay 16 KB page-aligned (verified after zipalign); a
- *    zipalign too old to do that says so instead of silently downgrading.
+ *    zipalign too old to do that is refused instead of downgrading to 4 KB.
  *  - "Launched" is not "booted": the marker must come from the process this
- *    run started and from the packaged bundle.
+ *    run started, from the packaged bundle, and with a committed scene (the
+ *    engine's `{}` answer is not one).
  *
  * Build-only mode (`--bundle-only`) skips APK and device work entirely: it
  * is the path CI and reviewers use to prove the authoring-to-bundle half
@@ -77,6 +78,9 @@ export const HOST_ASSET_NAME = "tenun_app.js";
  * bundle would mean the device ran something other than the injected bundle.
  */
 export const BOOT_MARKER = /booted bundle: packaged, scene (\d+) bytes/;
+
+/** Length of the engine's `{}` answer when a process committed no scene. */
+const NO_SCENE_BYTES = 2;
 
 /** Where a Gradle build of the embedder leaves its debug host APK. */
 const HOST_APK_RELATIVE = join("app", "build", "outputs", "apk", "debug", "app-debug.apk");
@@ -389,30 +393,30 @@ export async function apkAssetNames(run: Runner, unzip: string, apkPath: string)
 /**
  * Re-align the rewritten APK (after the last byte-level edit, before
  * signing). `-P 16` keeps the native libraries loadable on 16 KB-page
- * devices. A zipalign without that option can only 4 KB-align; that is
- * reported and then verified, never assumed away.
+ * devices. A zipalign without that option is refused: the legacy flags
+ * can only 4 KB-align, which would turn a 16 KB-ready host into an APK
+ * that does not load on such devices.
  */
-async function alignApk(run: Runner, zipalign: string, apkPath: string, log: (line: string) => void): Promise<void> {
+async function alignApk(run: Runner, zipalign: string, apkPath: string): Promise<void> {
   const failure: Failure = { code: "TJ_ERR_RUN_SIGNER", what: "zipalign failed" };
   // `-P` support is learned from a dry check: an unsupported option answers
   // with the usage text; a misaligned APK answers without it.
   const probe = await exec(run, zipalign, ["-c", "-P", "16", "4", apkPath], { timeoutMs: 120_000 }, failure);
-  const pageSizes = probe.code === 0 || !/invalid option|unknown flag|Usage:/i.test(probe.stdout + probe.stderr);
+  if (probe.code !== 0 && /invalid option|unknown flag|Usage:/i.test(probe.stdout + probe.stderr)) {
+    throw new AndroidRunError(
+      "TJ_ERR_RUN_TOOL",
+      `${zipalign} cannot 16 KB-align native libraries (no \`-P\` option); update the Android build-tools — ` +
+        "refusing to publish an APK that may not load on a 16 KB-page device"
+    );
+  }
 
   const aligned = join(dirname(apkPath), "aligned.apk");
-  const alignArgs = pageSizes
-    ? ["-f", "-P", "16", "4", apkPath, aligned]
-    : ["-f", "-p", "4", apkPath, aligned];
-  const align = await exec(run, zipalign, alignArgs, { timeoutMs: 120_000 }, failure);
+  const align = await exec(run, zipalign, ["-f", "-P", "16", "4", apkPath, aligned], { timeoutMs: 120_000 }, failure);
   if (align.code !== 0) {
     throw new AndroidRunError("TJ_ERR_RUN_SIGNER", `zipalign failed: ${tail(align.stderr || align.stdout, 20)}`);
   }
   await rename(aligned, apkPath);
 
-  if (!pageSizes) {
-    log("warn:   this zipalign cannot 16 KB-align native libraries; update the Android build-tools before targeting a 16 KB-page device");
-    return;
-  }
   const check = await exec(run, zipalign, ["-c", "-P", "16", "4", apkPath], { timeoutMs: 120_000 }, failure);
   if (check.code !== 0) {
     throw new AndroidRunError(
@@ -429,7 +433,8 @@ async function alignApk(run: Runner, zipalign: string, apkPath: string, log: (li
  * was — and two runs on one project never share a scratch file.
  *
  * Exported as the APK-assembly seam: the tests script it through a fake
- * runner, and a probe can drive it with the real Android tools.
+ * runner, and a probe can drive it with the real Android tools. A zipalign
+ * that cannot 16 KB-align is refused before anything is signed.
  */
 export async function publishInjectedApk(params: {
   readonly run: Runner;
@@ -438,9 +443,8 @@ export async function publishInjectedApk(params: {
   readonly bundlePath: string;
   readonly outApk: string;
   readonly keystore: string;
-  readonly log: (line: string) => void;
 }): Promise<void> {
-  const { run, tools, hostApk, bundlePath, outApk, keystore, log } = params;
+  const { run, tools, hostApk, bundlePath, outApk, keystore } = params;
   const { zip, unzip, zipalign, apksigner } = tools;
   await mkdir(dirname(outApk), { recursive: true });
   const staging = await mkdtemp(join(dirname(outApk), ".tenun-run-"));
@@ -489,7 +493,7 @@ export async function publishInjectedApk(params: {
       );
     }
 
-    await alignApk(run, zipalign, workApk, log);
+    await alignApk(run, zipalign, workApk);
 
     const sign = await exec(
       run,
@@ -1048,7 +1052,7 @@ export async function runAndroid(options: AndroidRunOptions): Promise<AndroidRun
   }
 
   // ---- 5. inject, align, sign, verify, publish ------------------------------
-  await publishInjectedApk({ run, tools, hostApk, bundlePath, outApk, keystore, log });
+  await publishInjectedApk({ run, tools, hostApk, bundlePath, outApk, keystore });
   log(`apk:    ${outApk}`);
 
   // ---- 6. install, launch, and prove THIS launch booted ---------------------
@@ -1117,7 +1121,9 @@ export async function runAndroid(options: AndroidRunOptions): Promise<AndroidRun
     const match = BOOT_MARKER.exec(lastLog);
     if (match) bootSceneBytes = Number(match[1]);
   }
-  if (bootSceneBytes <= 0) {
+  // "{}" (2 bytes) is the engine's answer when a process committed no scene.
+  // A host built before it told the two apart still logs it as a marker.
+  if (bootSceneBytes <= NO_SCENE_BYTES) {
     throw new AndroidRunError(
       "TJ_ERR_RUN_BOOT",
       `activity started but no boot marker with a committed scene appeared on ${serial} ` +

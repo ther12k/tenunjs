@@ -127,8 +127,9 @@ run additionally needs `ANDROID_HOME` (platform-tools and build-tools),
 build starts. The injected APK is assembled in a staging directory and
 replaces `<project>/dist/android/app-debug.apk` only after
 `apksigner verify` passes; native libraries stay 16 KB page-aligned
-(`zipalign -P 16`, verified), so a build-tools too old for `-P` reports
-that instead of publishing a 4 KB-only APK. Pass exactly one of
+(`zipalign -P 16`, verified), and a build-tools too old for `-P` fails
+the run instead of publishing a 4 KB-only APK — update it and rerun.
+Pass exactly one of
 `--host-apk` / `--host-project`. Windows device runs are refused
 (`--bundle-only` works).
 
