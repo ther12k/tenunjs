@@ -98,6 +98,45 @@ proves this leg continuously: the device job installs a JS-only variant
 (label `"Submit Note"`, entry prefix `"[Task] "`) and asserts the changes on
 screen.
 
+### One command for an authored TSX screen (`tenun run android`)
+
+A TSX-authored screen needs no hand-written host wiring, Gradle edit, or
+manual `adb` step. From the repository root, after `bun install`:
+
+```sh
+# Bundle only: no APK, no device. The bundle is smoke-run in a fresh script
+# context and must install the dispatch entry point and commit a scene.
+bun run tenun run android --bundle-only --project path/to/app
+
+# Build the host APK, inject the bundle, install, launch, and wait for this
+# launch's "booted bundle: packaged, …" log marker. --serial is never
+# inferred; --replace is needed once the host package is already installed.
+bun run tenun run android --host-project embedders/android \
+  --serial <adb-serial> --replace --project path/to/app
+
+bun run tenun run android --help      # every flag; exit codes are 0 / 1 / 2
+```
+
+The entry module (default `src/main.tsx`) default-exports
+`defineScreen({...})` and may export `theme`. The project must have
+`@tenunjs/widgets` installed (the generated wrapper imports it). A device
+run additionally needs `ANDROID_HOME` (platform-tools and build-tools),
+`zip`/`unzip`, and a debug keystore (`~/.android/debug.keystore`, alias
+`androiddebugkey`, password `android`; created by the first debug build —
+`--keystore` selects another). All of these are checked before the Gradle
+build starts. The injected APK is assembled in a staging directory and
+replaces `<project>/dist/android/app-debug.apk` only after
+`apksigner verify` passes; native libraries stay 16 KB page-aligned
+(`zipalign -P 16`, verified), and a build-tools too old for `-P` fails
+the run instead of publishing a 4 KB-only APK — update it and rerun.
+Pass exactly one of
+`--host-apk` / `--host-project`. Windows device runs are refused
+(`--bundle-only` works).
+
+`packages/cli/test/publish-probe.ts` drives the APK-assembly step with the
+real Android tools against a Gradle-built host; it is the host-side check
+for the alignment and signature guarantees above.
+
 ## 4. The CI device gate
 
 `verify-android-device` (see

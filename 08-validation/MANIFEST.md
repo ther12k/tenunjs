@@ -83,7 +83,7 @@ status: accepted
 | 04-api/canvas.md | a4797457f2ed26d3a8057b92d5955d64f4a72061bb90271eb0306f83c262d878 |
 | 04-api/counter-app-example.md | 1275574fede4c648c43dd5e7ff18f95980999d48da51851c8b7b1daa83f56965 |
 | 04-api/discovery.md | 3aab447eaf28328a135284c4f508f87968ea219e6b846dce9ffa291d61de7e46 |
-| 04-api/external-consumer-guide.md | 5a95464af0a9426c2edab968824967480e72f4bbed899760a181c0068e086af0 |
+| 04-api/external-consumer-guide.md | b55c98d77d4c80b427ed1298517563d75065cb7db1d869b738e2aa01932ba3f0 |
 | 04-api/flutter-migration.md | fcf7f9141e6e150ba4e6a10d35fc44634157ceb28a9d21e2fcacd29ce0415aef |
 | 04-api/index.md | 955097c4b68065796a3b552c19be5969391c86d2a78b081e80ece2e52e2679b1 |
 | 04-api/keys.md | da3c08bacd870faf1ca4d8d76fd5ff3b3eaf64e7c8c863d85d4ce479ef7c00d1 |
@@ -328,7 +328,7 @@ status: accepted
 | 08-validation/validation-report.md | 5c2477a3fd696f6a3a13a4060454794ea668ccbfe35904cb758773b414eb1714 |
 | 08-validation/votol-consumer-feedback-2026-10-02.md | 210a9b6bc63c9b4bac5b00d5b2c8dc80ee6ae6e85da431c8563c70b85e2ceb99 |
 | CONTRIBUTING.md | 4c0cace7528d2660fe223bc5dae2cb666515c7e75668727af7bec34851b42884 |
-| README.md | af125d4740565ed373a824ee82ed0469bac6665e72cc3929a1ea10067933f4c2 |
+| README.md | aa0dc339cdd4a3db62af66828509eaa347fa60619a0738a79b6956e4dd6eb929 |
 | index.md | f1952fc49182e6d5132d3e733c0d025d5881b63ceeb18353d5e595d30b8524af |
 | log.md | 176396687e309073cb61eafeefd618dc27602cfea5f23f7c98722ac767c6a862 |
 | references/technology-notes.md | 5cc47a642063b773c9b1d31fde3ce1125a13192d2e0a2ec82211a701b6b0bfe7 |

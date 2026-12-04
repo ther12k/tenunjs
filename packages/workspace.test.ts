@@ -107,8 +107,11 @@ function typeOnlySpecifiers(sourceText: string): string[] {
 }
 
 function collectModuleSpecifiers(sourceText: string): string[] {
-  const runtime = transpiler.scanImports(sourceText).map((entry) => entry.path);
-  return [...new Set([...runtime, ...typeOnlySpecifiers(sourceText)])];
+  // A shebang line is not module syntax (the transpiler rejects it in a
+  // source string); an executable's imports are checked like any other file.
+  const source = sourceText.replace(/^#![^\n]*\n?/, "");
+  const runtime = transpiler.scanImports(source).map((entry) => entry.path);
+  return [...new Set([...runtime, ...typeOnlySpecifiers(source)])];
 }
 
 type ImportCheck = { ok: true } | { ok: false; reason: string };
@@ -205,7 +208,8 @@ function realTreeViolations(): string[] {
   const violations: string[] = [];
   for (const pkg of expectedPackages) {
     const manifest = readPackageManifest(pkg);
-    for (const area of ["src", "test"]) {
+    // `bin` holds executables with a shebang; their imports obey the same policy.
+    for (const area of ["src", "test", "bin"]) {
       const areaDir = join(PACKAGES_DIR, pkg, area);
       if (!existsSync(areaDir)) continue;
       for (const file of listSourceFiles(areaDir)) {
@@ -372,6 +376,17 @@ describe("workspace dependency topology and package boundaries (TN-019)", () => 
     // Undeclared external (npm) dependency.
     expect(
       violationsForSource(widgets.name, widgets.dependencies, "widgets/src/leftpad.ts", 'import leftPad from "left-pad";')
+    ).toHaveLength(1);
+
+    // An executable's shebang hides nothing: the import is still checked.
+    const cli = readPackageManifest("cli");
+    expect(
+      violationsForSource(
+        cli.name,
+        cli.dependencies,
+        "cli/bin/tenun.ts",
+        '#!/usr/bin/env bun\nimport { ApplicationRuntime } from "@tenunjs/widgets";\n'
+      )
     ).toHaveLength(1);
   });
 });

@@ -27,7 +27,7 @@ All packages are strictly acyclic and compile under TypeScript `strict: true` wi
 | `@tenunjs/core` | Controller and typed action state model, screen definition, and application lifecycle (ADR-0009, TN-055–TN-057) | `@tenunjs/protocol`, `@tenunjs/jsx-runtime` |
 | `@tenunjs/widgets` | Core layout and UI widgets (`Column`, `Row`, `Text`, `Button`, `Card`, `Scaffold`, `AppBar`), plus the TN-133 application execution and scene contract: display-list scene model + `layoutScreen` lowering, `ApplicationRuntime` (screen sessions, host-verb dispatch, `STATE_SCHEMA` snapshots, fail-closed errors), and `installHostHandoff` (the commit/dispatch adapter hosts consume) | `@tenunjs/protocol`, `@tenunjs/jsx-runtime`, `@tenunjs/core` |
 | `@tenunjs/navigation` | Typed route definitions, route builders, and `NavigationHost` (ADR-0010, TN-062, TN-063) | `@tenunjs/protocol`, `@tenunjs/jsx-runtime`, `@tenunjs/core` |
-| `@tenunjs/cli` | Developer CLI entrypoint, command registry, project configuration schema/loader (TN-021), and the module-graph/asset-manifest builder (TN-022: discovery without execution, runtime/type/implicit edge tracking, content-hashed deterministic manifests) | `@tenunjs/protocol` |
+| `@tenunjs/cli` | Developer CLI: the `tenun` executable (`bin/tenun.ts`; after `bun install`, `bun run tenun …`), command registry with the stable exit codes 0/1/2, `tenun run android` (TN-106 slice: one authored screen → bundle → injected debug host APK → installed, launched app), project configuration schema/loader (TN-021), and the module-graph/asset-manifest builder (TN-022: discovery without execution, runtime/type/implicit edge tracking, content-hashed deterministic manifests) | `@tenunjs/protocol` |
 
 ## Verification
 

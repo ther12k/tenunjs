@@ -12,6 +12,9 @@ To rehearse from scratch:
    the entire loop).
 2. `bun install`
 3. `bun run typecheck && bun run build:app && bun run build:app:dev && bun run check:runtimes`
+4. `bun run tenun run android --bundle-only --entry src/main.screen.tsx` —
+   the installed `tenun` executable bundles this app's screen through the
+   generated host wrapper (no APK, no device).
 
 `vendor/` contents are regenerated, not committed. The committed
 `bun.lock` records the tarball-based resolution.

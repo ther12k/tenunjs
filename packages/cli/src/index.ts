@@ -42,6 +42,16 @@ export interface CliCommand {
   run: (args: readonly string[]) => Promise<number> | number;
 }
 
+export {
+  AndroidRunError,
+  RUN_USAGE,
+  publishInjectedApk,
+  runAndroid,
+  runCommand as runAndroidCommand,
+} from "./android";
+export type { AndroidRunOptions, AndroidRunResult, RunTools } from "./android";
+import { runCommand as runAndroidCommand } from "./android";
+
 export const commands: Record<string, CliCommand> = {
   version: {
     name: "version",
@@ -50,5 +60,10 @@ export const commands: Record<string, CliCommand> = {
       console.log(`tenun v${CLI_VERSION}`);
       return 0;
     },
+  },
+  run: {
+    name: "run",
+    description: "Build, install, and launch ONE authored screen on an Android target",
+    run: (args) => runAndroidCommand(args),
   },
 };
