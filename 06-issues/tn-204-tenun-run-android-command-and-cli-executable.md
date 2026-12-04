@@ -3,7 +3,7 @@ okf_version: 0.2
 title: "TN-204: tenun run android — one authored screen to an installed app, plus the tenun executable"
 summary: "The authoring-to-device loop for the single-screen case: one TSX module that default-exports defineScreen (plus optional theme) is bundled with the JSX mode pinned, smoke-run in a script context, injected into a debug host APK, re-aligned to 16 KB, signed, installed, launched, and proven by a boot marker with a committed scene from the launched process and the packaged bundle. The command is a real executable with a stable exit-code contract, and every check that does not need the built host APK runs before the first slow or destructive step."
 type: issue
-status: in-progress
+status: closed
 issue_id: "TN-204"
 priority: "P0"
 depends_on:
@@ -14,12 +14,45 @@ depends_on:
 
 # TN-204 — `tenun run android`, and the `tenun` executable
 
-## Status note (2026-12-03)
+## Status note (2026-12-04, closed)
 
-Implemented on `feat/android-run-command` (`893fdf0`, with the
-pre-merge review fixes in `fa83e4f`), stacked on TN-203's `bd28265` —
+Landed in [PR #295](https://github.com/ther12k/tenunjs/pull/295),
+squash-merged to `main` as `22ac1ff` (branch commits `893fdf0` and
+the pre-merge review fixes in `fa83e4f`). Stacked on TN-203 (`cda89d0`):
 a fresh install crashes on its first tap without that fix, so the two
-land together. Filed after the fact.
+landed together. Filed after the fact. The `main` push run at `22ac1ff`
+passed 8/8 jobs on the first attempt (60 instrumented tests on the
+emulator, `DEVICE ACCEPTANCE PASS`).
+
+Residuals, still open and not silently dropped (pre-merge review;
+none filed as issues yet):
+
+- The landed command was not run end-to-end on a device after the
+  review fixes; the recorded device run is of `893fdf0`. `fa83e4f` is
+  covered by the scripted device fakes, the real-tool publish probe,
+  and CI. It changed the alignment step, the committed-scene
+  requirement (boot marker and `MainActivity`), and command dispatch.
+- A top-level `console.log` passes the bundle smoke run, whose context
+  exposes `console`, but the device bridge registers only
+  `tenun_commit` and `tenun_host_call`: there is no `console` on
+  device (read from the bridge code, not run on a device). Authors
+  have no on-device log API.
+- Only `--flag value` parses; `--flag=value` is refused as an unknown
+  option.
+- The bundle is written next to the output APK before its smoke run,
+  so a bundle that fails the smoke run stays on disk.
+- The host-overwrite guard compares file identity before the Gradle
+  build, so an `--out-apk` aimed at a not-yet-built host output is
+  not caught.
+- `bin.test.ts` compares a resolved real path with an unresolved one;
+  that should fail wherever the temporary directory is behind a
+  symbolic link (macOS). Not run there.
+- No negative tests for the "exactly one asset" guard, the package-id
+  check, or theme wiring.
+- The OTA trial path in `MainActivity` still counts the engine's `{}`
+  answer as a committed scene. The boot marker was fixed; this path
+  was left as OTA scope.
+- The physical-device IME/accessibility journey stays with TN-112.
 
 ## Required outcome
 
@@ -80,7 +113,8 @@ Gradle edits, or manual adb steps.
 
 ## Evidence
 
-- Commit `893fdf0`; 25 files, +2704/−19.
+- Branch commit `893fdf0` (25 files, +2704/−19) plus the review fixes
+  in `fa83e4f`, landed on `main` as `22ac1ff` (#295).
 - 929 Bun tests / 0 fail, typecheck, manifest, consumer rehearsal,
   frozen install; Kotlin JVM tests and device-test compilation pass.
 - Real-tool publish probe: the Gradle host APK is 16 KB-aligned, the
