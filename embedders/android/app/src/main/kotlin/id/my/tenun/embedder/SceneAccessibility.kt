@@ -29,7 +29,9 @@ class SemanticsBridgeState {
          *  [MAX_ANNOUNCEMENTS_PER_COMMIT] per commit, most recent first). */
         val announcements: List<String>,
         /** True when the accessibility-focused node disappeared from this commit. */
-        val focusCleared: Boolean
+        val focusCleared: Boolean,
+        /** The host's ordered list of children changed. */
+        val structureChanged: Boolean
     )
 
     private val virtualIds = HashMap<String, Int>()
@@ -45,6 +47,8 @@ class SemanticsBridgeState {
     }
 
     fun virtualIdFor(semanticId: String): Int? = virtualIds[semanticId]
+
+    fun virtualIdsInOrder(): List<Int> = currentOrdered.map { virtualIds.getValue(it.id) }
 
     fun focusedVirtualId(): Int? = focusedVirtualId
 
@@ -67,6 +71,7 @@ class SemanticsBridgeState {
      */
     fun onSceneCommitted(semantics: SceneSemantics?): CommitDiff {
         val previous = current
+        val previousOrder = currentOrdered
         val previousFocus = focusedVirtualId
         if (semantics == null) {
             current = emptyMap()
@@ -74,9 +79,11 @@ class SemanticsBridgeState {
             virtualIds.clear()
             val cleared = previousFocus != null
             focusedVirtualId = null
-            return CommitDiff(emptyList(), emptyList(), cleared)
+            return CommitDiff(emptyList(), emptyList(), cleared, previousOrder.isNotEmpty())
         }
         val ordered = semantics.nodes
+        val structureChanged = previousOrder.size != ordered.size ||
+            ordered.indices.any { ordered[it].id != previousOrder[it].id }
         val byId = ordered.associateBy { it.id }
         for (node in ordered) {
             if (node.id !in virtualIds) {
@@ -115,7 +122,7 @@ class SemanticsBridgeState {
         if (announcements.size > MAX_ANNOUNCEMENTS_PER_COMMIT) {
             announcements.subList(0, announcements.size - MAX_ANNOUNCEMENTS_PER_COMMIT).clear()
         }
-        return CommitDiff(changed, announcements, focusCleared)
+        return CommitDiff(changed, announcements, focusCleared, structureChanged)
     }
 
     companion object {
@@ -175,9 +182,16 @@ class TenunAccessibilityProvider(
     }
 
     override fun createAccessibilityNodeInfo(virtualViewId: Int): AccessibilityNodeInfo? {
+        val view = host.hostView
+        if (virtualViewId == HOST_VIEW_ID) {
+            // Android starts traversal at the real view, not a virtual id.
+            val info = AccessibilityNodeInfo.obtain(view)
+            view.onInitializeAccessibilityNodeInfo(info)
+            for (id in state.virtualIdsInOrder()) info.addChild(view, id)
+            return info
+        }
         val node = state.nodeByVirtualId(virtualViewId) ?: return null
         val info = AccessibilityNodeInfo.obtain()
-        val view = host.hostView
         info.setSource(view, virtualViewId)
         info.setParent(view)
         info.packageName = view.context.packageName
@@ -219,6 +233,7 @@ class TenunAccessibilityProvider(
     }
 
     override fun performAction(virtualViewId: Int, action: Int, arguments: Bundle?): Boolean {
+        if (virtualViewId == HOST_VIEW_ID) return host.hostView.performAccessibilityAction(action, arguments)
         val node = state.nodeByVirtualId(virtualViewId) ?: return false
         return when (action) {
             AccessibilityNodeInfo.ACTION_CLICK ->

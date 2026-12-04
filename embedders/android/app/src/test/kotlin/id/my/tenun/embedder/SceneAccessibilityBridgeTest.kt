@@ -1,6 +1,7 @@
 package id.my.tenun.embedder
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -94,6 +95,28 @@ class SceneAccessibilityBridgeTest {
         assertEquals(node("c").id, state.nodeByVirtualId(idC)!!.id)
         assertNull(state.nodeByVirtualId(idB1))
         assertEquals(0, first.changedVirtualIds.size) // first commit: nothing to diff
+    }
+
+    @Test
+    fun childListFollowsSceneOrderAndInvalidatesOnlyOnStructureChanges() {
+        val state = SemanticsBridgeState()
+        val a = node("a")
+        val b = node("b")
+        assertTrue(state.onSceneCommitted(SceneSemantics(listOf(a, b))).structureChanged)
+        val firstOrder = state.virtualIdsInOrder()
+        assertEquals(listOf(state.virtualIdFor("a"), state.virtualIdFor("b")), firstOrder)
+
+        val labelled = a.copy(label = "new label")
+        assertFalse(state.onSceneCommitted(SceneSemantics(listOf(labelled, b))).structureChanged)
+        assertEquals(firstOrder, state.virtualIdsInOrder())
+
+        assertTrue(state.onSceneCommitted(SceneSemantics(listOf(b, labelled))).structureChanged)
+        assertEquals(firstOrder.reversed(), state.virtualIdsInOrder())
+        assertTrue(state.onSceneCommitted(SceneSemantics(listOf(b))).structureChanged)
+        assertEquals(listOf(firstOrder.last()), state.virtualIdsInOrder())
+        assertTrue(state.onSceneCommitted(null).structureChanged)
+        assertTrue(state.virtualIdsInOrder().isEmpty())
+        assertFalse(state.onSceneCommitted(null).structureChanged)
     }
 
     @Test

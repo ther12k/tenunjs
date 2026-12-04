@@ -19,6 +19,7 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.ViewConfiguration
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityNodeProvider
 import android.view.inputmethod.BaseInputConnection
@@ -160,7 +161,7 @@ class TenunSurfaceView @JvmOverloads constructor(
             // clear the bridge so a swapped application's ids never read as
             // "the same element" to a screen reader. The new engine's first
             // committed scene re-populates the bridge through syncFromScene.
-            semanticsBridgeState.onSceneCommitted(null)
+            onSemanticsCommitted(null)
             // Reflect the engine's already-committed scene (including the
             // JS-provided button label) before the first draw, so the view
             // renders the JavaScript application's initial state.
@@ -644,7 +645,7 @@ class TenunSurfaceView @JvmOverloads constructor(
                     beginRouteTransition(transitionSource, applied, spec)
                 }
                 adoptDisplayTextInput(applied, editResponse)
-                onSemanticsCommitted(applied)
+                onSemanticsCommitted(applied.semantics)
                 return true
             }
             SceneHolder.Outcome.REJECTED -> {
@@ -661,6 +662,7 @@ class TenunSurfaceView @JvmOverloads constructor(
             SceneHolder.Outcome.NOT_A_DISPLAY_LIST -> {
                 endDisplayTextInput(notifyRuntime = false)
                 sceneHolder.clear()
+                onSemanticsCommitted(null)
             }
         }
         try {
@@ -1188,13 +1190,11 @@ class TenunSurfaceView @JvmOverloads constructor(
             contentX >= tap.x && contentX <= tap.x + tap.w &&
                 contentY >= tap.y && contentY <= tap.y + tap.h
         }
-        if (hit == null) return false
-        val dispatched = dispatchSceneAction(hit.action, hit.payloadJson ?: "{}")
-        if (dispatched && !dispatchedOnce) {
-            dispatchedOnce = true
-            onFirstSuccessfulDispatch?.invoke()
-        }
-        return dispatched
+        if (hit == null || engine == null) return false
+        dispatchSceneAction(hit.action, hit.payloadJson ?: "{}")
+        // Matching a region consumes the gesture even if its handler throws.
+        // In particular, a failed long-press must not become a tap on release.
+        return true
     }
 
     /**
@@ -1204,16 +1204,17 @@ class TenunSurfaceView @JvmOverloads constructor(
      */
     private fun dispatchSceneAction(action: String, payloadJson: String): Boolean {
         val eng = engine ?: return false
-        // TN-137: the result channel distinguishes a FAILED handler (null —
-        // it threw) from a successful dispatch; a thrown action must not
-        // fire the OTA trial's dispatch criterion, and there is nothing to
-        // sync (the engine kept its last committed scene).
-        val handlerResult = eng.dispatchActionResult(action, payloadJson)
-        if (handlerResult == null) return true
+        // A failed handler keeps the last committed scene and cannot satisfy
+        // the OTA trial's dispatch criterion, regardless of input source.
+        if (eng.dispatchActionResult(action, payloadJson) == null) return false
         // The committed scene arrives via tenun_commit;
         // the dispatch return value is engine state.
         syncFromScene(eng.getLatestScene())
         redraw()
+        if (!dispatchedOnce) {
+            dispatchedOnce = true
+            onFirstSuccessfulDispatch?.invoke()
+        }
         return true
     }
 
@@ -1330,8 +1331,15 @@ class TenunSurfaceView @JvmOverloads constructor(
     }
 
     /** Applied-scene hook: advance the bridge and emit its diff as events. */
-    private fun onSemanticsCommitted(scene: DisplayListScene) {
-        val diff = semanticsBridgeState.onSceneCommitted(scene.semantics)
+    private fun onSemanticsCommitted(semantics: SceneSemantics?) {
+        val diff = semanticsBridgeState.onSceneCommitted(semantics)
+        if (!isShown || context.getSystemService(AccessibilityManager::class.java)?.isEnabled != true) return
+        if (diff.structureChanged) {
+            // Services cache the host node's child list, not just individual nodes.
+            sendAccessibilityEventUnchecked(AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED).apply {
+                contentChangeTypes = AccessibilityEvent.CONTENT_CHANGE_TYPE_SUBTREE
+            })
+        }
         for (virtualId in diff.changedVirtualIds) {
             accessibilityHost.sendVirtualViewEvent(virtualId, AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
         }
