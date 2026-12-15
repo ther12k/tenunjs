@@ -273,6 +273,18 @@ installed):
   iOS, release signing, and hot reload are unchanged (TN-023, TN-042,
   TN-106).
 
+## Addendum — 2026-12-15: snapshot ownership
+
+- **`exportState()` returns a detached copy.** Plain records and arrays
+  in state are deep-copied per export, so editing state afterwards does
+  not change a snapshot you already hold. Values that are not plain
+  data — class instances, accessors, a `toJSON` method — are still
+  passed by reference for the host's serializer.
+- **`restore()` is all-or-nothing.** Every state copy and session mount
+  is prepared before any live session is replaced. A snapshot whose
+  state throws when it is mounted leaves route, per-screen state, and
+  the tap table as they were.
+
 ## Reproducing the rehearsal
 
 `.github/scripts/verify-consumer.sh` (run by the `verify-typescript` CI
