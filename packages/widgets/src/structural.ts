@@ -18,6 +18,8 @@
 import { HostWidgetKind } from "@tenunjs/protocol";
 import { jsx, type WidgetChild, type WidgetNode } from "@tenunjs/jsx-runtime";
 
+type ChildProps = { child?: WidgetChild; children?: WidgetChild };
+
 /**
  * Builds a virtual layout node. Children arrive either through JSX
  * (`children`) or the Flutter-style `child` prop; both normalize onto the
@@ -28,7 +30,7 @@ function virtual<P extends object>(kind: symbol, props: P): WidgetNode {
     kind,
     key: null,
     props,
-    children: childrenOf(props as Record<string, unknown>),
+    children: childrenOf(props as ChildProps),
   } as unknown as WidgetNode;
 }
 
@@ -41,10 +43,10 @@ function flatten(into: WidgetChild[], child: WidgetChild): void {
   into.push(child);
 }
 
-function childrenOf(props: Record<string, unknown>): readonly WidgetChild[] {
+export function childrenOf(props: ChildProps): readonly WidgetChild[] {
   const kids: WidgetChild[] = [];
-  flatten(kids, props.child as WidgetChild | undefined);
-  flatten(kids, props.children as WidgetChild | undefined);
+  flatten(kids, props.child);
+  flatten(kids, props.children);
   return Object.freeze(kids);
 }
 

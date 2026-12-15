@@ -25,10 +25,14 @@ import {
   GestureDetector,
   LayoutError,
   layoutScreen,
+  Row,
   Scaffold,
+  SizedBox,
+  Stack,
   Text,
   ThemeScopeBox,
   type DisplayListScene,
+  type WidgetNode,
 } from "../src/index";
 
 const theme = {
@@ -172,6 +176,93 @@ describe("function components resolve once per render (measure and place share o
     const texts = scene.ops.filter((op) => op.op === "text").map((op) => (op as { text: string }).text);
     expect(texts).toContain("invocation 1");
     expect(texts.some((t) => t === "invocation 2")).toBe(false);
+  });
+
+  test("an absent function child has the same scene and gaps as an omitted child", () => {
+    const button = (label: string) => jsx(Button, { onPress: () => {}, children: label });
+    let calls = 0;
+    function MaybeButton({ show }: { show: boolean }): WidgetNode | null {
+      calls += 1;
+      return show ? button("Optional") : null;
+    }
+    function WrappedButton(props: { show: boolean }): WidgetNode {
+      return jsx(MaybeButton, props);
+    }
+    const before = button("Before");
+    const after = button("After");
+    const row = (middle?: WidgetNode) => jsxs(Row, { gap: 12, children: [before, middle, after] });
+    const omitted = layoutScreen(theme, row(), 320);
+    const hidden = layoutScreen(theme, row(jsx(WrappedButton, { show: false })), 320);
+    expect(hidden.scene).toEqual(omitted.scene);
+    expect(hidden.tapRuns).toHaveLength(2);
+    expect(calls).toBe(1);
+
+    const visible = layoutScreen(theme, row(jsx(WrappedButton, { show: true })), 320);
+    expect(visible.scene.semantics?.nodes.map((node) => node.label)).toEqual(["Before", "Optional", "After"]);
+    expect(visible.tapRuns).toHaveLength(3);
+    expect(calls).toBe(2);
+  });
+
+  test("a null child cannot become the sizing child of a Stack", () => {
+    function Hidden(): null { return null; }
+    const base = jsx(SizedBox, { width: 140, height: 84 });
+    const text = jsx(Text, { children: "Overlay" });
+    const omitted = layoutScreen(theme, jsxs(Stack, { children: [base, text] }), 320);
+    const hidden = layoutScreen(theme, jsxs(Stack, { children: [jsx(Hidden, {}), base, text] }), 320);
+    expect(hidden.scene).toEqual(omitted.scene);
+    expect(hidden.scene.contentHeight).toBe(84);
+  });
+
+  test("function props preserve a single widget and an explicitly supplied child array", () => {
+    function PassThrough({ children }: { children: WidgetNode }): WidgetNode {
+      return children;
+    }
+    function FromTuple({ children }: { children: readonly [null, WidgetNode] }): WidgetNode {
+      return children[1];
+    }
+    const text = jsx(Text, { children: "Passed through" });
+    const expected = layoutScreen(theme, text, 320).scene;
+    const authoredTuple = [null, text] as const;
+    expect(layoutScreen(theme, jsx(PassThrough, { children: text }), 320).scene).toEqual(expected);
+    expect(layoutScreen(theme, jsx(FromTuple, { children: authoredTuple }), 320).scene).toEqual(expected);
+  });
+
+  test("a function receives the child array captured when its node was constructed", () => {
+    function First({ children }: { children: readonly WidgetNode[] }): WidgetNode {
+      return children[0]!;
+    }
+    const original = jsx(Text, { children: "Original" });
+    const children = [original];
+    const tree = jsx(First, { children });
+    children[0] = jsx(Text, { children: "Changed later" });
+    expect(layoutScreen(theme, tree, 320).scene).toEqual(layoutScreen(theme, original, 320).scene);
+  });
+
+  test("a hidden function child does not contribute text to its parent's interactive label", () => {
+    function Hidden(_props: { children: string }): null { return null; }
+    function WrappedHidden(props: { children: string }): WidgetNode { return jsx(Hidden, props); }
+    function WrappedScaffold(): WidgetNode { return jsx(Scaffold, { children: "Unpainted text" }); }
+    const tree = jsx(GestureDetector, {
+      onTap: () => {},
+      children: jsxs(Column, { children: [
+        jsx(WrappedHidden, { children: "Hidden label" }),
+        jsx(Text, { children: "Visible label" }),
+        jsx(WrappedScaffold, {}),
+      ] }),
+    });
+    const { scene } = layoutScreen(theme, tree, 320);
+    expect(scene.semantics?.nodes.map((node) => node.label)).toEqual(["Visible label"]);
+  });
+
+  test("a root function must resolve to a widget node", () => {
+    function Hidden(): null { return null; }
+    expect(() => layoutScreen(theme, jsx(Hidden, {}), 320)).toThrow(/root widget cannot resolve to null/);
+  });
+
+  test("non-resolving function wrappers fail visibly instead of hanging layout", () => {
+    function Loop(): WidgetNode { return jsx(Loop, {}); }
+    const tree = jsx(Card, { children: jsx(Loop, {}) });
+    expect(() => layoutScreen(theme, tree, 320)).toThrow(/Function widget wrappers did not resolve/);
   });
 });
 

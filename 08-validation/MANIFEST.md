@@ -92,7 +92,7 @@ status: accepted
 | 04-api/net.md | a170d6308153c89f5611ea7d0fce58595f04bcd7acc16a3a227e326365dab449 |
 | 04-api/single-file-screen.md | faeeec8af9cd79580a0221883fa4181fc30a9eedc270f1aabaf051e03a05029d |
 | 04-api/split-controller-view.md | 8fa4af86fa781072ea9b537006821bd9d336e62988de00baabd5177b42736683 |
-| 04-api/widgets-and-styling.md | 8c8c0ab54fe5e731552b1b8afa3e7d98ab5cb5b5d3135538f5ef82e2c2fe3add |
+| 04-api/widgets-and-styling.md | 1587c3ba64db0e9e71d64db7dffa8ce9766eeaf69292170acc3617ad1c726ed4 |
 | 05-delivery/definition-of-done.md | 17adc84f6703efedcde2aaecaf79c1f9946cb6a3c603e70949cde46f584fefe3 |
 | 05-delivery/dependency-graph.md | af2323a75df499ec9d1c58c9c6ea5d3e7a114b8f8fbfed29216ff8130a94c777 |
 | 05-delivery/github-setup.md | 9988283c92ed14677e71efcec3de569f37c90eeac7ea69ab52eea55f6f3fc437 |

@@ -27,9 +27,10 @@
  * Independent scrolling and general widget clipping remain separate contracts.
  */
 
-import type { WidgetChild, WidgetNode } from "@tenunjs/jsx-runtime";
+import type { FunctionWidget, WidgetChild, WidgetNode } from "@tenunjs/jsx-runtime";
 import {
   CenterKind,
+  childrenOf,
   ContainerKind,
   ExpandedKind,
   GestureDetectorKind,
@@ -50,7 +51,7 @@ export interface LayoutViewport {
 }
 
 export type LayoutErrorCode =
-  | "INVALID_VIEWPORT" | "INVALID_CONSTRAINT" | "UNBOUNDED_FLEX"
+  | "INVALID_VIEWPORT" | "INVALID_TREE" | "INVALID_CONSTRAINT" | "UNBOUNDED_FLEX"
   | "INVALID_TRANSITION" | "INVALID_COLOR_REF" | "INVALID_THEME_TOKEN"
   | "INVALID_TRANSPARENCY";
 
@@ -563,14 +564,8 @@ interface InternalContext extends RenderContext {
    * parent's own node (Button label, GestureDetector caption) — the Text
    * lowering suppresses its own node then. */
   absorbedText: number;
-  /**
-   * Per-render function-component resolutions. measure and place walk the
-   * tree separately; without this cache every component would be INVOKED
-   * once per walk, so an impure component painted its second result while
-   * geometry was measured from its first. One resolution per node per
-   * render: the first invocation is authoritative for both passes.
-   */
-  componentCache: Map<AnyNode, AnyNode>;
+  /** Share function-widget resolutions between measure and place, within a scope. */
+  componentCache: ComponentCache;
 }
 
 /**
@@ -631,7 +626,7 @@ export function ThemeScopeBox(props: ThemeScopeProps): WidgetNode {
       ...(props.textScale !== undefined ? { textScale: props.textScale } : {}),
       ...(props.platform !== undefined ? { platform: props.platform } : {}),
     },
-    children: (props as { children?: WidgetChild[] }).children ?? [],
+    children: childrenOf({ children: props.children }),
   } as unknown as WidgetNode;
 }
 
@@ -1108,6 +1103,25 @@ interface AnyNode {
   kind: unknown;
   props: Record<string, unknown>;
   children: readonly WidgetChild[];
+  componentChildren?: WidgetChild;
+}
+
+interface ComponentCache {
+  resolved: Map<AnyNode, AnyNode | null>;
+  scopes: Map<AnyNode, ComponentCache>;
+}
+
+function createComponentCache(): ComponentCache {
+  return { resolved: new Map(), scopes: new Map() };
+}
+
+function scopedComponentCache(parent: ComponentCache, scope: AnyNode): ComponentCache {
+  let cache = parent.scopes.get(scope);
+  if (!cache) {
+    cache = createComponentCache();
+    parent.scopes.set(scope, cache);
+  }
+  return cache;
 }
 
 function isWidgetNode(child: WidgetChild): child is WidgetNode {
@@ -1125,6 +1139,10 @@ function asNode(node: WidgetNode): AnyNode {
   let cached = asNodeCache.get(node);
   if (!cached) {
     cached = { kind: node.kind, props: node.props as Record<string, unknown>, children: node.children };
+    if (typeof node.kind === "function") {
+      // Hand-built nodes may only carry the normalized child list.
+      cached.componentChildren = "componentChildren" in node ? node.componentChildren : node.children;
+    }
     asNodeCache.set(node, cached);
   }
   return cached;
@@ -1137,19 +1155,15 @@ function textContent(node: AnyNode): string {
     .join("");
 }
 
-/** Direct widget children, dropping text (text children are leaf content). */
-function widgetChildren(node: AnyNode): AnyNode[] {
-  return node.children.filter(isWidgetNode).map(asNode);
-}
-
-/** Flattens string/number children into synthetic text nodes. */
-function childNodes(node: AnyNode): AnyNode[] {
+/** Resolve direct children before counting slots, gaps, or flex shares. */
+function childNodes(ctx: InternalContext, node: AnyNode, includeText = true): AnyNode[] {
   const result: AnyNode[] = [];
   for (const child of node.children) {
-    if (typeof child === "string" || typeof child === "number") {
+    if (isWidgetNode(child)) {
+      const resolved = resolveNode(ctx, asNode(child));
+      if (resolved !== null) result.push(resolved);
+    } else if (includeText && (typeof child === "string" || typeof child === "number")) {
       result.push({ kind: "text", props: {}, children: [child] });
-    } else if (isWidgetNode(child)) {
-      result.push(asNode(child));
     }
   }
   return result;
@@ -1194,42 +1208,46 @@ function makeWidgetContext(ctx: InternalContext): WidgetContext {
 }
 
 /**
- * Invokes a function-component node. buildNode moves `children` out of
- * props onto the node, so the call hands them back the way JSX would.
- * Callers go through resolveOnce/resolveNode so each node's component
- * runs at most once per render (see InternalContext.componentCache).
- * Function widgets receive (props, context) and can call currentWidgetContext().
+ * Invokes a function widget with its JSX children prop and active context.
+ * Callers resolve through the per-render cache (including null results).
  */
-function callComponent(ctx: InternalContext, node: AnyNode): AnyNode {
-  const fn = node.kind as (props: Record<string, unknown>, context: WidgetContext) => WidgetNode;
-  const prev = activeWidgetContext;
+function callComponent(ctx: InternalContext, node: AnyNode): AnyNode | null {
+  const fn = node.kind as FunctionWidget<Record<string, unknown>, WidgetContext>;
   const widgetCtx = makeWidgetContext(ctx);
-  activeWidgetContext = widgetCtx;
-  try {
-    return asNode(fn({ ...node.props, children: node.children }, widgetCtx));
-  } finally {
-    activeWidgetContext = prev;
+  const result = withWidgetContext(widgetCtx, () => fn({ ...node.props, children: node.componentChildren }, widgetCtx));
+  if (result === null) return null;
+  if (!isWidgetNode(result)) {
+    throw new LayoutError("INVALID_TREE", "A function widget must return a widget node or null");
   }
+  return asNode(result);
 }
 
-/** Memoized single invocation of a node's component within one render. */
-function resolveOnce(ctx: InternalContext, node: AnyNode): AnyNode {
-  let resolved = ctx.componentCache.get(node);
-  if (!resolved) {
+/** Memoized single invocation of a node's component within its render scope. */
+function resolveOnce(ctx: InternalContext, node: AnyNode): AnyNode | null {
+  const cache = ctx.componentCache.resolved;
+  let resolved = cache.get(node);
+  if (resolved === undefined) {
     resolved = callComponent(ctx, node);
-    ctx.componentCache.set(node, resolved);
+    cache.set(node, resolved);
   }
   return resolved;
 }
+
+const MAX_COMPONENT_WRAPPERS = 256;
 
 /**
  * Fully resolves function-component wrappers so parent layouts can match
  * the concrete kind (e.g. JSX `<Positioned>` resolving to PositionedKind).
  * Each link of the chain resolves through the per-render cache.
  */
-function resolveNode(ctx: InternalContext, kid: AnyNode): AnyNode {
-  let current = kid;
-  while (typeof current.kind === "function") current = resolveOnce(ctx, current);
+function resolveNode(ctx: InternalContext, kid: AnyNode): AnyNode | null {
+  let current: AnyNode | null = kid;
+  for (let depth = 0; current !== null && typeof current.kind === "function"; depth++) {
+    if (depth === MAX_COMPONENT_WRAPPERS) {
+      throw new LayoutError("INVALID_TREE", `Function widget wrappers did not resolve after ${depth} steps`);
+    }
+    current = resolveOnce(ctx, current);
+  }
   return current;
 }
 
@@ -1324,9 +1342,8 @@ function withDimensions(bounds: Constraints, props: Record<string, unknown>): Co
 }
 
 /** A decorating wrapper passes its inner constraints to its single child. */
-function decorationLayout(ctx: InternalContext, node: AnyNode, bounds: Constraints, pad = 0, gap = 0): NodeLayout {
+function decorationLayout(ctx: InternalContext, kids: AnyNode[], bounds: Constraints, pad = 0, gap = 0): NodeLayout {
   const inner = inset(bounds, pad);
-  const kids = childNodes(node);
   const frames = kids.map((kid) => measure(ctx, kid, kids.length === 1 ? inner : loose(inner.maxW)));
   let y = pad;
   const children = kids.map((kid, index) => {
@@ -1350,7 +1367,7 @@ function flexLayout(ctx: InternalContext, node: AnyNode, bounds: Constraints, ax
   const mainMax = horizontal ? inner.maxW : inner.maxH;
   const crossMax = horizontal ? inner.maxH : inner.maxW;
   const align = crossAlignOf(node.props, horizontal ? "center" : "start");
-  const kids = childNodes(node).map((kid) => resolveNode(ctx, kid));
+  const kids = childNodes(ctx, node);
   const flexes = kids.map((kid) => {
     if (kid.kind !== ExpandedKind) return 0;
     const value = kid.props.flex ?? 1;
@@ -1448,7 +1465,7 @@ function scrollLayout(ctx: InternalContext, node: AnyNode, bounds: Constraints):
   const pad = paddingOf(ctx, node.props, 0);
   const gap = gapOf(ctx, node.props);
   const inner = inset(bounds, pad);
-  const kids = childNodes(node).map((kid) => resolveNode(ctx, kid));
+  const kids = childNodes(ctx, node);
   for (const kid of kids) {
     if (kid.kind === ScrollViewKind) {
       throw new LayoutError("INVALID_CONSTRAINT", "Nested ScrollView is not part of this scroll contract yet");
@@ -1479,7 +1496,7 @@ function scrollLayout(ctx: InternalContext, node: AnyNode, bounds: Constraints):
 }
 
 function stackLayout(ctx: InternalContext, node: AnyNode, bounds: Constraints): NodeLayout {
-  const kids = childNodes(node).map((kid) => resolveNode(ctx, kid));
+  const kids = childNodes(ctx, node);
   const baseIndex = kids.findIndex((kid) => kid.kind !== PositionedKind);
   const base = kids[baseIndex];
   const baseFrame = base ? measure(ctx, base, loose(bounds.maxW, bounds.maxH)) : undefined;
@@ -1508,7 +1525,7 @@ function stackLayout(ctx: InternalContext, node: AnyNode, bounds: Constraints): 
       minW: width ?? 0, maxW: width ?? frame.w,
       minH: height ?? 0, maxH: height ?? frame.h,
     };
-    for (const nested of childNodes(kid)) {
+    for (const nested of childNodes(ctx, kid)) {
       const child = measure(ctx, nested, childBounds);
       children.push({
         kid: nested, frame: child,
@@ -1521,7 +1538,8 @@ function stackLayout(ctx: InternalContext, node: AnyNode, bounds: Constraints): 
 }
 
 function scaffoldLayout(ctx: InternalContext, node: AnyNode, bounds: Constraints): NodeLayout {
-  const kids = widgetChildren(node).map((kid) => resolveNode(ctx, kid));
+  // The scaffold lays out widget children only (app bar and body).
+  const kids = childNodes(ctx, node, false);
   const appBar = kids.find((kid) => kid.kind === "app-bar");
   const bodies = kids.filter((kid) => kid !== appBar);
   const barFrame = appBar ? measure(ctx, appBar, { ...loose(bounds.maxW), minW: bounds.maxW }) : { w: 0, h: 0 };
@@ -1547,7 +1565,6 @@ function measure(ctx: InternalContext, node: AnyNode, boundsOrWidth: Constraints
 
 function measureNode(ctx: InternalContext, node: AnyNode, bounds: Constraints): Frame {
   const { kind, props } = node;
-  if (typeof kind === "function") return measure(ctx, resolveOnce(ctx, node), bounds);
   if (kind === TextFieldKind) {
     resolveTextFieldProps(props);
     return constrain({ w: Number.isFinite(bounds.maxW) ? bounds.maxW : 240, h: 72 }, bounds);
@@ -1565,25 +1582,28 @@ function measureNode(ctx: InternalContext, node: AnyNode, bounds: Constraints): 
     const prevLocale = ctx.locale;
     const prevTextScale = ctx.textScale;
     const prevPlatform = ctx.platform;
+    const prevComponents = ctx.componentCache;
     if (props.locale !== undefined) ctx.locale = validateLocale(props.locale, "ThemeScope locale");
     if (props.textScale !== undefined) ctx.textScale = validateTextScale(props.textScale, "ThemeScope textScale");
     if (props.platform !== undefined) ctx.platform = validatePlatform(props.platform, "ThemeScope platform");
+    ctx.componentCache = scopedComponentCache(prevComponents, node);
     try {
-      return decorationLayout(ctx, node, bounds).frame;
+      return decorationLayout(ctx, childNodes(ctx, node), bounds).frame;
     } finally {
       if (pushed) ctx.tokenScopes.pop();
       ctx.locale = prevLocale;
       ctx.textScale = prevTextScale;
       ctx.platform = prevPlatform;
+      ctx.componentCache = prevComponents;
     }
   }
   if (kind === SizedBoxKind) {
     const own = withDimensions(bounds, props);
-    const frames = childNodes(node).map((kid) => measure(ctx, kid, own));
+    const frames = childNodes(ctx, node).map((kid) => measure(ctx, kid, own));
     return constrain({ w: Math.max(...frames.map((frame) => frame.w), 0), h: Math.max(...frames.map((frame) => frame.h), 0) }, own);
   }
   if (kind === CenterKind) {
-    const frames = childNodes(node).map((kid) => measure(ctx, kid, loose(bounds.maxW, bounds.maxH)));
+    const frames = childNodes(ctx, node).map((kid) => measure(ctx, kid, loose(bounds.maxW, bounds.maxH)));
     return constrain({
       w: Number.isFinite(bounds.maxW) ? bounds.maxW : Math.max(...frames.map((frame) => frame.w), 0),
       h: Number.isFinite(bounds.maxH) ? bounds.maxH : Math.max(...frames.map((frame) => frame.h), 0),
@@ -1597,15 +1617,16 @@ function measureNode(ctx: InternalContext, node: AnyNode, bounds: Constraints): 
   }
   if (kind === ContainerKind) {
     const own = withDimensions(bounds, props);
-    if (childNodes(node).length === 0) return constrain({ w: own.maxW, h: own.minH }, own);
-    return decorationLayout(ctx, node, own, paddingOf(ctx, props, 0)).frame;
+    const kids = childNodes(ctx, node);
+    if (kids.length === 0) return constrain({ w: own.maxW, h: own.minH }, own);
+    return decorationLayout(ctx, kids, own, paddingOf(ctx, props, 0)).frame;
   }
   if (kind === IconKind) {
     const size = dimension(props, "size") ?? 24;
     return constrain({ w: textWidth(typeof props.glyph === "string" ? props.glyph : "", size), h: Math.round(size * 1.2) }, bounds);
   }
   if (kind === PositionedKind || kind === ExpandedKind || kind === GestureDetectorKind || typeof kind === "symbol") {
-    return decorationLayout(ctx, node, bounds).frame;
+    return decorationLayout(ctx, childNodes(ctx, node), bounds).frame;
   }
   switch (kind) {
     case "text": {
@@ -1626,7 +1647,7 @@ function measureNode(ctx: InternalContext, node: AnyNode, bounds: Constraints): 
       const label = textContent(node) || "Button";
       return constrain({ w: Math.max(96, textWidth(label, typography(ctx, "body").size) + 48), h: 64 }, bounds);
     }
-    case "card": return decorationLayout(ctx, node, bounds, paddingOf(ctx, props, 16), spacing(ctx, "sm", 8)).frame;
+    case "card": return decorationLayout(ctx, childNodes(ctx, node), bounds, paddingOf(ctx, props, 16), spacing(ctx, "sm", 8)).frame;
     case "column": return flexLayout(ctx, node, bounds, "column").frame;
     case "row": return flexLayout(ctx, node, bounds, "row").frame;
     case "app-bar": return constrain({ w: bounds.maxW, h: 96 }, bounds);
@@ -1748,9 +1769,6 @@ function place(ctx: InternalContext, node: AnyNode, x: number, y: number, frame:
   const { w, h, bounds } = frame;
   if (!bounds) throw new LayoutError("INVALID_CONSTRAINT", "Placement requires the measured constraints");
 
-  if (typeof kind === "function") {
-    return place(ctx, resolveOnce(ctx, node), x, y, frame);
-  }
   if (kind === TextFieldKind) {
     placeTextField(ctx, props, x, y, w, h);
     return h;
@@ -1819,12 +1837,13 @@ function place(ctx: InternalContext, node: AnyNode, x: number, y: number, frame:
       ...ctx,
       palette: merged,
       theme: { ...ctx.theme, colors: { ...ctx.theme.colors, ...scopeThemeColors(merged) } },
+      componentCache: scopedComponentCache(ctx.componentCache, node),
       locale,
       textScale,
       platform,
     };
     try {
-      placeChildren(scoped, decorationLayout(scoped, node, bounds), x, y);
+      placeChildren(scoped, decorationLayout(scoped, childNodes(scoped, node), bounds), x, y);
     } finally {
       if (pushed) ctx.slotScopes.pop();
       if (pushedTokens) ctx.tokenScopes.pop();
@@ -1834,14 +1853,14 @@ function place(ctx: InternalContext, node: AnyNode, x: number, y: number, frame:
     return h;
   }
   if (kind === SizedBoxKind) {
-    for (const kid of childNodes(node)) {
+    for (const kid of childNodes(ctx, node)) {
       const child = measure(ctx, kid, withDimensions(bounds, props));
       place(ctx, kid, x, y, child);
     }
     return h;
   }
   if (kind === CenterKind) {
-    for (const kid of childNodes(node)) {
+    for (const kid of childNodes(ctx, node)) {
       const child = measure(ctx, kid, loose(bounds.maxW, bounds.maxH));
       place(ctx, kid, x + (w - child.w) / 2, y + (h - child.h) / 2, child);
     }
@@ -1892,14 +1911,14 @@ function place(ctx: InternalContext, node: AnyNode, x: number, y: number, frame:
     return h;
   }
   if (kind === ExpandedKind || kind === PositionedKind) {
-    placeChildren(ctx, decorationLayout(ctx, node, bounds), x, y);
+    placeChildren(ctx, decorationLayout(ctx, childNodes(ctx, node), bounds), x, y);
     return h;
   }
   if (kind === GestureDetectorKind) {
     // TN-179: descendant text is absorbed into this node's label.
     ctx.absorbedText++;
     try {
-      placeChildren(ctx, decorationLayout(ctx, node, bounds), x, y);
+      placeChildren(ctx, decorationLayout(ctx, childNodes(ctx, node), bounds), x, y);
     } finally {
       ctx.absorbedText--;
     }
@@ -1912,7 +1931,7 @@ function place(ctx: InternalContext, node: AnyNode, x: number, y: number, frame:
       actions.push({ name: "long-press", tapId: addTap(ctx, x, y, w, h, props.onLongPress as () => void, "long-press") });
     }
     if (actions.length > 0 || props.semanticsLabel !== undefined) {
-      const label = typeof props.semanticsLabel === "string" ? props.semanticsLabel : deepTextContent(node);
+      const label = typeof props.semanticsLabel === "string" ? props.semanticsLabel : deepTextContent(ctx.componentCache, node);
       ctx.semantics.push({
         id: semanticId(props.semanticsId, { x, y, w, h }),
         role: "generic",
@@ -1936,7 +1955,7 @@ function place(ctx: InternalContext, node: AnyNode, x: number, y: number, frame:
       const width = dimension(props, "borderWidth") ?? 3;
       ctx.ops.push({ op: "outline", x, y, w, h, r: radius, color: stroke, width });
     }
-    placeChildren(ctx, decorationLayout(ctx, node, withDimensions(bounds, props), pad), x, y);
+    placeChildren(ctx, decorationLayout(ctx, childNodes(ctx, node), withDimensions(bounds, props), pad), x, y);
     return h;
   }
   if (kind === IconKind) {
@@ -1967,7 +1986,7 @@ function place(ctx: InternalContext, node: AnyNode, x: number, y: number, frame:
     return h;
   }
   if (typeof kind === "symbol") {
-    placeChildren(ctx, decorationLayout(ctx, node, bounds), x, y);
+    placeChildren(ctx, decorationLayout(ctx, childNodes(ctx, node), bounds), x, y);
     return h;
   }
 
@@ -2086,7 +2105,7 @@ function place(ctx: InternalContext, node: AnyNode, x: number, y: number, frame:
         color: roleColor(ctx, props.background) ?? ctx.theme.colors?.surfaceRaised ?? "#1C1C24",
         ...(elevated ? { shadow: 12 } : {}),
       });
-      placeChildren(ctx, decorationLayout(ctx, node, bounds, pad, spacing(ctx, "sm", 8)), x, y);
+      placeChildren(ctx, decorationLayout(ctx, childNodes(ctx, node), bounds, pad, spacing(ctx, "sm", 8)), x, y);
       // TN-179: a Card is decorative unless it opts in — the previously
       // dead `semantics` prop now emits an explicit container node (the
       // architecture's "meaningful canvas content provides explicit
@@ -2320,7 +2339,7 @@ function layoutWrapChildren(ctx: InternalContext, node: AnyNode, maxWidth: numbe
     entries = [];
     lineWidth = 0;
   };
-  for (const kid of childNodes(node)) {
+  for (const kid of childNodes(ctx, node)) {
     const frame = measure(ctx, kid, maxWidth);
     if (entries.length > 0 && lineWidth + spacingValue + frame.w > maxWidth) flush();
     lineWidth += (entries.length > 0 ? spacingValue : 0) + frame.w;
@@ -2353,13 +2372,17 @@ function semanticId(id: unknown, b: { x: number; y: number; w: number; h: number
   return `sem@${b.x},${b.y},${b.w},${b.h}`;
 }
 
-/** TN-179: deep visible text of a subtree, for interactive parents that
- *  absorb descendant labels into their own node. */
-function deepTextContent(node: AnyNode): string {
+/** TN-179: collect authored labels for interactive parents. A function
+ *  that layout resolved to null contributes no label or descendants. */
+function deepTextContent(cache: ComponentCache, node: AnyNode): string {
+  let result: AnyNode | null | undefined = node;
+  while (result && typeof result.kind === "function") result = cache.resolved.get(result);
+  if (result === null) return "";
+  const childCache = result?.kind === ThemeScope ? cache.scopes.get(result) ?? cache : cache;
   let out = "";
   for (const child of node.children) {
     if (typeof child === "string" || typeof child === "number") out += String(child);
-    else if (isWidgetNode(child)) out += deepTextContent(asNode(child));
+    else if (isWidgetNode(child)) out += deepTextContent(childCache, asNode(child));
   }
   return out;
 }
@@ -2469,7 +2492,7 @@ export function layoutScreen(
     textFields: [],
     textFieldIds: new Set(),
     textInput,
-    componentCache: new Map(),
+    componentCache: createComponentCache(),
     finish() {
       return {
         tenun: "display-list" as const,
@@ -2489,7 +2512,13 @@ export function layoutScreen(
       };
     },
   };
+  if (!isWidgetNode(tree)) {
+    throw new LayoutError("INVALID_TREE", "A screen requires a root widget node");
+  }
   const root = resolveNode(ctx, asNode(tree));
+  if (root === null) {
+    throw new LayoutError("INVALID_TREE", "A screen's root widget cannot resolve to null");
+  }
   const explicitRootWidth = root.kind === SizedBoxKind ||
     ((root.kind === ContainerKind || root.kind === Canvas) && typeof root.props.width === "number");
   const bounds: Constraints = viewport
