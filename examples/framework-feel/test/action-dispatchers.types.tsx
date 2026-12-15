@@ -1,0 +1,65 @@
+import { defineAction, defineScreen, type ScreenActionContext } from "@tenunjs/core";
+import { Button, Column, TextField } from "@tenunjs/widgets";
+
+interface PlanState {
+  title: string;
+  completed: number;
+}
+
+// Compile-time contract exercised by the root typecheck's examples project.
+defineScreen({
+  name: "ActionDispatchersContract",
+  initialState: (): PlanState => ({ title: "", completed: 0 }),
+  actions: {
+    changePlanTitle({ state, input }: ScreenActionContext<PlanState, string>) {
+      state.title = input;
+    },
+    completeTask({ state }) {
+      state.completed++;
+    },
+    editDraft({ state, input }: ScreenActionContext<PlanState>) {
+      if (typeof input === "string") state.title = input;
+    },
+    restoreTitle({ state, input }: ScreenActionContext<PlanState, string | undefined>) {
+      state.title = input ?? "Untitled plan";
+    },
+    setCompleted: defineAction<PlanState, number>({
+      run({ state, input }) { state.completed = input; },
+    }),
+    resetCompleted: defineAction<PlanState, void>({
+      run({ state }) { state.completed = 0; },
+    }),
+  },
+  view({ state, actions }) {
+    if (false) {
+      actions.changePlanTitle("Release day");
+      // @ts-expect-error A required string payload cannot be omitted.
+      actions.changePlanTitle();
+      // @ts-expect-error A title is not a number.
+      actions.changePlanTitle(123);
+      // @ts-expect-error Button invokes onPress without a payload.
+      <Button onPress={actions.changePlanTitle}>Change title</Button>;
+
+      actions.completeTask();
+      actions.editDraft();
+      actions.editDraft("Draft");
+      actions.restoreTitle();
+      actions.restoreTitle("Draft");
+      // @ts-expect-error Omission does not allow other payload types.
+      actions.restoreTitle(123);
+      actions.resetCompleted();
+      actions.setCompleted(1);
+      // @ts-expect-error A typed ActionDefinition still requires its payload.
+      actions.setCompleted();
+    }
+    return (
+      <Column>
+        <TextField id="plan-title" value={state.title} onChanged={actions.changePlanTitle} />
+        <Button onPress={() => actions.changePlanTitle("New plan")}>Start plan</Button>
+        <Button onPress={actions.completeTask}>Complete task</Button>
+        <Button onPress={actions.restoreTitle}>Restore title</Button>
+        <Button onPress={actions.resetCompleted}>Reset tasks</Button>
+      </Column>
+    );
+  },
+});

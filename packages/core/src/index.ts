@@ -71,11 +71,14 @@ export function defineController<
   });
 }
 
+// Omission sends undefined; the default unknown input still accepts both forms.
+type SimpleActionDispatcher<I> = undefined extends I ? (input?: I) => void : (input: I) => void;
+
 export type ActionDispatchers<A> = {
   [K in keyof A]: A[K] extends ActionDefinition<any, infer I, any>
     ? (input: I) => void
     : A[K] extends SimpleActionHandler<any, infer I>
-    ? (input?: I) => void
+    ? SimpleActionDispatcher<I>
     : () => void;
 };
 
