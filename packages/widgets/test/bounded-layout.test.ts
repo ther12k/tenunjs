@@ -296,6 +296,51 @@ describe("TN-157 bounded framework layout", () => {
     expect(stretched.y).toBe(0);
     expect(stretched.h).toBe(100);
   });
+  test("bounded Row shrinks labels proportionally in either order", () => {
+    const labels = [
+      jsx(Text, { semanticsId: "shipping", children: "Shipping address for this order" }),
+      jsx(Text, { semanticsId: "tracking", children: "Tracking details for my order" }),
+    ];
+    for (const children of [labels, [...labels].reverse()]) {
+      const { scene } = layoutScreen({}, jsxs(Row, { gap: 8, children }), { width: 320, height: 120 });
+      const nodes = scene.semantics!.nodes;
+      expect(nodes).toHaveLength(2);
+      const [first, second] = nodes.map(({ bounds }) => bounds);
+      expect(second!.x + second!.w).toBeLessThanOrEqual(320);
+      expect(second!.x - (first!.x + first!.w)).toBeCloseTo(8, 5);
+      // The 31- and 29-character labels get caps of 161.2 and 150.8.
+      // Equal caps would leave "Tracking details" together on one line.
+      expect(nodes.find(({ id }) => id === "shipping")!.bounds.w).toBeCloseTo(152.32, 5);
+      expect(nodes.find(({ id }) => id === "tracking")!.bounds.w).toBeCloseTo(133.28, 5);
+      expect(scene.ops.filter(({ op }) => op === "text")).toHaveLength(5);
+    }
+  });
+  test.each([
+    ["fits after redistributing shrink at the wrap floor", 294, 114.24, true],
+    ["preserves overflow when the wrap floors cannot fit", 250, 95.2, false],
+  ] as const)("bounded Row %s", (_name, width, longWidth, fits) => {
+    const tree = jsxs(Row, {
+      padding: 10,
+      gap: 8,
+      children: [
+        jsx(Text, { children: "ShorterLabel" }),
+        jsx(Container, { width: 40, height: 10, color: red }),
+        jsx(Text, { children: "MuchLongerTrackingLabel" }),
+      ],
+    });
+    const { scene } = layoutScreen({}, tree, { width, height: 120 });
+    const [short, long] = scene.semantics!.nodes.map(({ bounds }) => bounds);
+    const fixed = box(scene, red);
+    // The 96-unit wrap cap fits 10 characters at the default text size.
+    expect(short!.x).toBe(10);
+    expect(short!.w).toBeCloseTo(95.2, 5);
+    expect(fixed.x).toBeCloseTo(short!.x + short!.w + 8, 5);
+    expect(fixed.w).toBe(40);
+    expect(long!.x).toBeCloseTo(fixed.x + fixed.w + 8, 5);
+    if (fits) expect(long!.x + long!.w).toBeLessThanOrEqual(width - 10);
+    else expect(long!.x + long!.w).toBeGreaterThan(width);
+    expect(long!.w).toBeCloseTo(longWidth, 5);
+  });
   test("Stack retains the sizing child's natural bounds after discovering its frame", () => {
     const row = jsxs(Row, {
       align: "center",

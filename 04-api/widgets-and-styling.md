@@ -228,6 +228,8 @@ axis in either direction; cross-axis stretch also assigns an actual child
 box. Geometry and hit regions use the same allocation. An Expanded in an
 unbounded main axis throws `LayoutError` with `UNBOUNDED_FLEX`.
 
+In a bounded Row without `Expanded`, text, Row and Column children wider than 96 units are re-measured under a smaller maximum width when they would overflow: in proportion to their measured width, independent of child order, and never below 96 units. Every other child keeps its width and is taken out of the budget before it is shared. When those minimums cannot all fit, the Row overflows rather than shrinking them further. An unbounded Row never shrinks.
+
 `ApplicationRuntime` accepts `viewport` as an alternative to its legacy
 `designWidth` option:
 
