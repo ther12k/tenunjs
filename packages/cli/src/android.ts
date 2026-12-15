@@ -547,6 +547,22 @@ async function sameFile(a: string, b: string): Promise<boolean> {
   }
 }
 
+/**
+ * The host APK is read-only. Identity alone is not enough: with
+ * --host-project the Gradle output does not exist until the build runs, so
+ * an --out-apk aimed at it can only be recognised by path up front. Identity
+ * is checked again once the host exists, for an alias through a symlinked
+ * directory that is invisible before the build.
+ */
+async function assertOutputIsNotHost(outApk: string, hostApk: string): Promise<void> {
+  if (outApk === hostApk || (await sameFile(outApk, hostApk))) {
+    throw new AndroidRunError(
+      "TJ_ERR_RUN_OUTPUT_COLLISION",
+      `output APK ${outApk} is the input host APK; the host artifact is read-only`
+    );
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Bundle
 // ---------------------------------------------------------------------------
@@ -957,12 +973,7 @@ export async function runAndroid(options: AndroidRunOptions): Promise<AndroidRun
     }
     // The host APK is read-only; refuse before it could be built or copied.
     const hostPath = hostApkOption ?? join(hostProject!, HOST_APK_RELATIVE);
-    if (await sameFile(outApk, hostPath)) {
-      throw new AndroidRunError(
-        "TJ_ERR_RUN_OUTPUT_COLLISION",
-        `output APK ${outApk} is the input host APK; the host artifact is read-only`
-      );
-    }
+    await assertOutputIsNotHost(outApk, hostPath);
     if (hostProject && !toolLocation(join(hostProject, "gradlew"))) {
       const wrapper = join(hostProject, "gradlew");
       const remedy = existsSync(wrapper) ? "it is not executable (run: chmod +x gradlew)" : "not found";
@@ -1015,6 +1026,8 @@ export async function runAndroid(options: AndroidRunOptions): Promise<AndroidRun
   if (!existsSync(hostApk)) {
     throw new AndroidRunError("TJ_ERR_RUN_HOST_APK", `host APK not found: ${hostApk}`);
   }
+  // The build may have created the file an --out-apk alias points at.
+  await assertOutputIsNotHost(outApk, hostApk);
   const identity = await readApkIdentity(run, tools.aapt2, hostApk);
   if (!identity.packageId.includes("tenun")) {
     throw new AndroidRunError(

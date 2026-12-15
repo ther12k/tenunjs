@@ -601,6 +601,75 @@ describe("tenun run android — the device stages, scripted", () => {
       await fixture.cleanup();
     }
   }, 120_000);
+
+  test("--out-apk aimed at a host output that does not exist yet is refused before anything runs", async () => {
+    const fixture = await deviceFixture();
+    const { root, cleanup } = await makeProject();
+    const previousSdk = process.env.ANDROID_HOME;
+    process.env.ANDROID_HOME ??= tmpdir();
+    try {
+      const embedder = join(root, "embedders", "android");
+      const builtHost = join(embedder, "app", "build", "outputs", "apk", "debug", "app-debug.apk");
+      // A first build: the Gradle output does not exist yet, so file identity cannot see it.
+      await mkdir(embedder, { recursive: true });
+      const gradlew = join(embedder, "gradlew");
+      await writeFile(gradlew, "#!/bin/sh\nexit 0\n");
+      await chmod(gradlew, 0o755);
+
+      const device = fakeDevice(fixture.tools);
+      const options = { ...optionsFor(root, fixture, device.runner), hostApk: undefined, hostProject: embedder };
+      await expect(runAndroid({ ...options, outApk: builtHost })).rejects.toMatchObject({
+        code: "TJ_ERR_RUN_OUTPUT_COLLISION",
+        message: expect.stringContaining("read-only"),
+      });
+      expect(device.calls).toEqual([]);
+    } finally {
+      if (previousSdk === undefined) delete process.env.ANDROID_HOME;
+      else process.env.ANDROID_HOME = previousSdk;
+      await cleanup();
+      await fixture.cleanup();
+    }
+  }, 120_000);
+
+  test("an --out-apk alias of the host output through a symlinked directory is refused once the build creates it", async () => {
+    const fixture = await deviceFixture();
+    const { root, cleanup } = await makeProject();
+    const previousSdk = process.env.ANDROID_HOME;
+    process.env.ANDROID_HOME ??= tmpdir();
+    try {
+      const embedder = join(root, "embedders", "android");
+      const outputDir = join(embedder, "app", "build", "outputs", "apk", "debug");
+      const builtHost = join(outputDir, "app-debug.apk");
+      await mkdir(embedder, { recursive: true });
+      const gradlew = join(embedder, "gradlew");
+      await writeFile(gradlew, "#!/bin/sh\nexit 0\n");
+      await chmod(gradlew, 0o755);
+      // Neither the output directory nor the host exists yet, so the alias only
+      // resolves once Gradle has created the output.
+      const aliasDir = join(root, "host-output-alias");
+      await symlink(outputDir, aliasDir);
+
+      const device = fakeDevice(fixture.tools, async (call) => {
+        if (call.command !== gradlew) return undefined;
+        await mkdir(outputDir, { recursive: true });
+        await writeFile(builtHost, "host-bytes");
+        return { ...OK, stdout: "", stderr: "" };
+      });
+      const options = { ...optionsFor(root, fixture, device.runner), hostApk: undefined, hostProject: embedder };
+      await expect(runAndroid({ ...options, outApk: join(aliasDir, "app-debug.apk") })).rejects.toMatchObject({
+        code: "TJ_ERR_RUN_OUTPUT_COLLISION",
+      });
+      // The build had to run before the alias could be recognised; nothing was published.
+      expect(device.calls.filter((call) => call.command === gradlew)).toHaveLength(1);
+      expect(device.trace().some((entry) => entry.startsWith("adb install"))).toBe(false);
+      expect(await readFile(builtHost, "utf8")).toBe("host-bytes");
+    } finally {
+      if (previousSdk === undefined) delete process.env.ANDROID_HOME;
+      else process.env.ANDROID_HOME = previousSdk;
+      await cleanup();
+      await fixture.cleanup();
+    }
+  }, 120_000);
 });
 
 describe("tenun run android — command exit codes and argument holes", () => {
