@@ -255,6 +255,8 @@ or supplying both initial `viewport` and `designWidth` fail with
 `INVALID_VIEWPORT` before state changes. Invalid numeric widget constraints
 fail with `INVALID_CONSTRAINT`; zero-sized widget boxes remain valid.
 
+A function widget may return `null` to omit itself; it is then left out of its parent's slots, gaps and flex shares. A function that returns anything else, a screen root that resolves to `null`, or a chain of function widgets longer than 256 links fails with `INVALID_TREE`.
+
 The [Day Plan foundation](../examples/framework-feel/README.md) exercises
 this API with ordinary TSX screens and one custom visual. TN-158 connects
 the runtime to automatic browser/Android viewport delivery, described

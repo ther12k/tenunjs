@@ -19,6 +19,7 @@ export interface SourceLocation {
   columnNumber?: number;
 }
 
+/** A null result omits a child; an application screen still needs a root node. */
 export type FunctionWidget<P = any, C = any> = (props: P, context?: C) => WidgetNode<any> | null;
 
 /**
@@ -35,6 +36,8 @@ export interface WidgetNode<P = any> {
   readonly key: Key | null;
   readonly props: Readonly<P>;
   readonly children: readonly WidgetChild[];
+  /** Original children for invoking a function widget, not the normalized tree list. */
+  readonly componentChildren?: WidgetChild;
   readonly source?: SourceLocation;
 }
 
@@ -134,6 +137,7 @@ export function buildNode<P extends object = Record<string, unknown>>(
     key: explicitKey,
     props: Object.freeze(rawProps),
     children,
+    ...(typeof type === "function" ? { componentChildren: copyChildArrays(childrenProp) } : {}),
   };
 }
 
@@ -169,6 +173,11 @@ function normalizeChildren(children: WidgetChild | undefined): readonly WidgetCh
     return Object.freeze(result);
   }
   return Object.freeze([children]);
+}
+
+/** Snapshot the authored array shape without flattening it or dropping slots. */
+function copyChildArrays(children: WidgetChild): WidgetChild {
+  return Array.isArray(children) ? Object.freeze(children.map(copyChildArrays)) : children;
 }
 
 /**
