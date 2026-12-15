@@ -92,7 +92,7 @@ status: accepted
 | 04-api/net.md | a170d6308153c89f5611ea7d0fce58595f04bcd7acc16a3a227e326365dab449 |
 | 04-api/single-file-screen.md | faeeec8af9cd79580a0221883fa4181fc30a9eedc270f1aabaf051e03a05029d |
 | 04-api/split-controller-view.md | 8fa4af86fa781072ea9b537006821bd9d336e62988de00baabd5177b42736683 |
-| 04-api/widgets-and-styling.md | 8c8c0ab54fe5e731552b1b8afa3e7d98ab5cb5b5d3135538f5ef82e2c2fe3add |
+| 04-api/widgets-and-styling.md | 3b7b67c22c8db9840947904137a91e96c1bd56304fcc57961eddfa92cfc501bb |
 | 05-delivery/definition-of-done.md | 17adc84f6703efedcde2aaecaf79c1f9946cb6a3c603e70949cde46f584fefe3 |
 | 05-delivery/dependency-graph.md | af2323a75df499ec9d1c58c9c6ea5d3e7a114b8f8fbfed29216ff8130a94c777 |
 | 05-delivery/github-setup.md | 9988283c92ed14677e71efcec3de569f37c90eeac7ea69ab52eea55f6f3fc437 |
@@ -309,7 +309,7 @@ status: accepted
 | 06-issues/tn-196-ota-activation-policy-and-state-migrations.md | efc479b9bd9d4344d76b4a3ee6941ba00ccb485c5b5e974fe6ec1bb6710d2f5a |
 | 06-issues/tn-197-ui-activity-ota-journey.md | d569bb4bc5a23bea480926004c8f0ed40b137e58183beb6ba5919c60db65f124 |
 | 06-issues/tn-198-raster-throughput-benchmark.md | 8c1d34aa1b10968216d57d61c79a0bc1d28cfb2f4ac6dcad66106f59ef0637b4 |
-| 06-issues/tn-199-scene-transparency-contract.md | 938814f468f13dadc3e7c75505441d2114b7207a3a1c8768f884f0d84e7f1c7e |
+| 06-issues/tn-199-scene-transparency-contract.md | 9a9721fa34f29bac0b6d3916c1644740344eca233f1e97b94f8cefb975d15a94 |
 | 06-issues/tn-200-linux-platform-tags.md | d6fe17ab69e9430564dc550ac7122b01a09ec6425d00d707e8422b036da646bd |
 | 06-issues/tn-201-mpris-media-capability.md | 51fc2d30bf287504f7db781f668afec530a137a172a5ebe4c557e03bb20c30f3 |
 | 06-issues/tn-202-linux-embedder.md | 0e057fcb6de173986877d009a16f112f7189fe36ed4695fdeb647e76f9fb18ed |

@@ -163,6 +163,36 @@ descriptor. Taps are hit regions whose payload ids index a callback table
 rebuilt on every render. Hosts paint scene primitives and supply platform
 input services from explicit descriptors; they do not evaluate TSX widgets.
 
+### Transparent scenes (TN-199)
+
+The scene above is opaque: its host paints `background` first. A scene can
+declare itself transparent instead. Pass `{ transparent: true }` as the
+fifth argument of `layoutScreen(theme, tree, viewport, textInput, options)`
+and the scene carries `"transparent": true`:
+
+```json
+{ "tenun": "display-list", "version": 1, "designWidth": 760, "contentHeight": 560,
+  "background": "#101014", "transparent": true, "ops": [], "taps": [] }
+```
+
+A host that knows the field paints no background fill and outputs
+premultiplied RGBA for the window compositor to blend. A host that predates
+the field ignores it and paints `background` as usual, which is why
+`background` stays on the wire. Anything other than a boolean throws
+`LayoutError` with `INVALID_TRANSPARENCY`; when the option is absent the
+field is omitted and the scene is byte-identical to one laid out before the
+option existed.
+
+Three limits are deliberate:
+
+- Per-widget transparency is not part of this contract; the flag is
+  scene-wide.
+- `ApplicationRuntime` does not expose the option. Only a host that calls
+  `layoutScreen` directly can declare a transparent scene (the lekuvo
+  pilot, TN-202).
+- The Android host ignores the field and stays opaque; `SurfaceView` is an
+  opaque surface and mobile applications do not request transparency.
+
 ## Controlled single-line TextField (TN-160)
 
 Use the public widget inside a screen driven by `ApplicationRuntime`:
