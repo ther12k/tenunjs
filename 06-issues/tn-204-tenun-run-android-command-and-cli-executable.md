@@ -7,7 +7,6 @@ status: closed
 issue_id: "TN-204"
 priority: "P0"
 depends_on:
-  - "TN-106"
   - "TN-133"
   - "TN-203"
 ---
@@ -23,6 +22,15 @@ a fresh install crashes on its first tap without that fix, so the two
 landed together. Filed after the fact. The `main` push run at `22ac1ff`
 passed 8/8 jobs on the first attempt (60 instrumented tests on the
 emulator, `DEVICE ACCEPTANCE PASS`).
+
+Dependency correction (2026-12-15): this issue was filed with TN-106
+among its dependencies, and TN-106 is still open. TN-204 never required
+it finished — it is the Android-only build/run/package slice of TN-106's
+scope, lists that wider scope under "Out of scope", and its actual
+prerequisites were TN-133 (the host-handoff contract) and TN-203 (the
+first-tap crash). TN-106 was removed from `depends_on` here and in the
+index rather than waived, so this closure does not rest on an open
+issue.
 
 Residuals, still open and not silently dropped (pre-merge review;
 none filed as issues yet):

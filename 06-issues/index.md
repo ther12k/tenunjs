@@ -200,7 +200,7 @@ developer loop that builds on it.
 | Issue | Priority | Depends on | Title |
 | --- | --- | --- | --- |
 | [TN-203](tn-203-android-accessibility-tree-and-tap-crash.md) | P0 | TN-179, TN-180 | Android accessibility tree reachable from the window, and no crash on taps without a service |
-| [TN-204](tn-204-tenun-run-android-command-and-cli-executable.md) | P0 | TN-106, TN-133, TN-203 | `tenun run android` — one authored screen to an installed app, plus the `tenun` executable |
+| [TN-204](tn-204-tenun-run-android-command-and-cli-executable.md) | P0 | TN-133, TN-203 | `tenun run android` — one authored screen to an installed app, plus the `tenun` executable |
 
 ## M7 — Pilot, stabilization, and beta
 
