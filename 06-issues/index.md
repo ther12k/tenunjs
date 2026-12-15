@@ -331,3 +331,17 @@ to the mobile roadmap.
 | [TN-200](tn-200-linux-platform-tags.md) | P0 | — | Linux platform tags — CapabilityPlatform and platform metadata |
 | [TN-201](tn-201-mpris-media-capability.md) | P1 | TN-200 | MPRIS/DBus media capability — desktop metadata and playback state |
 | [TN-202](tn-202-linux-embedder.md) | P1 | TN-199, TN-200, TN-201 | Linux embedder — lekuvo-host vertical slice |
+
+## TS contract fixes from the authoring-loop review (2026-12-15)
+
+Four contract defects in the public TypeScript packages, found in a
+review after the TN-203/TN-204 authoring loop landed and filed with
+their fixes. Each is reproduced by a test that fails without it; none
+changes the wire contract.
+
+| Issue | Priority | Depends on | Title |
+| --- | --- | --- | --- |
+| [TN-205](tn-205-required-action-payload.md) | P1 | TN-133 | A required action payload can be omitted at the call site |
+| [TN-206](tn-206-bounded-row-shrink.md) | P2 | TN-157 | Bounded Row shrinks its children in child order instead of in proportion |
+| [TN-207](tn-207-nullable-function-widgets.md) | P1 | TN-068, TN-133 | A function widget that resolves to null breaks layout |
+| [TN-208](tn-208-snapshot-isolation.md) | P1 | TN-133, TN-163 | State snapshots alias live state, and restore can half-apply |
