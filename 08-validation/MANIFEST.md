@@ -102,7 +102,7 @@ status: accepted
 | 05-delivery/risk-register.md | 65dbf43285abc603f65dbd8a15bdc8bbcb63d414626ff7de8e0fe33cd3375219 |
 | 05-delivery/roadmap.md | 4b0defde7c21a01f0c48d0657d7293af971272e1233fea65be1cbf79085aa34d |
 | 05-delivery/traceability.md | 4401e835716fe6581d452a81bc089269a4f45114fa35743e41e479cba715250c |
-| 06-issues/index.md | 9271180c34dc512c02236c81de2046246c7144f315aa43524decf2da34a8bac7 |
+| 06-issues/index.md | df24857330291b2cb3fcc99b3422940df2ff7879189bffb1ce0b323d420fb94a |
 | 06-issues/m0-index.md | bba40918bb603b716de6e131ff843d7d0f23cbc31556e021280b0593c6bac595 |
 | 06-issues/m1-index.md | 1beddebb18838eabc2104a13103fbb19a5ace129b2f4327f784cd548ea26af5f |
 | 06-issues/m2-index.md | 83e519f386b97296d39f3d58560e02ba8ebe7207ecd6898230383614d19a4321 |
@@ -216,7 +216,7 @@ status: accepted
 | 06-issues/tn-103-implement-android-library-packaging-symbols-and-sample-app-assembly.md | af91217601619010a9cc403f7d65eee5613f8e55f724fb06b90198bdb20e2d0e |
 | 06-issues/tn-104-close-accessible-mobile-application-foundation-gate.md | aeb02dea2fc608cdc51eb349521595d9166b9749dcd62a295e5d4778e2915550 |
 | 06-issues/tn-105-implement-create-tenun-and-project-generation-cli.md | 8ce2c34ec64eab63e2cb65efc05d1722cc7c644d611ad959b972d84d7594bf4e |
-| 06-issues/tn-106-implement-unified-build-run-device-log-test-and-package-commands.md | 78e2055d16a0a662b6e556645f452c95450be5bb3649617c0ef94e4d6dc85888 |
+| 06-issues/tn-106-implement-unified-build-run-device-log-test-and-package-commands.md | ba6eec624e4c31ac6b78e4529487b0852a9f2c3decdb851be067a2b1c1f666fa |
 | 06-issues/tn-107-implement-development-bundle-server-and-fast-refresh-protocol.md | 23602c0f1336affec60b7014f068445090378e9935bce4186e8b005aa0d24bc3 |
 | 06-issues/tn-108-implement-source-maps-and-cross-layer-development-error-overlay.md | cac6e5b342a292070c98d6a4063570e9042ab0db725f8334d92649b4611e53a4 |
 | 06-issues/tn-109-implement-controller-action-and-effect-unit-test-harness.md | beca64c2cc63cb3fdb87d1ab68696cdee4e707204191b6860db7a9c198ac1c81 |
@@ -313,8 +313,8 @@ status: accepted
 | 06-issues/tn-200-linux-platform-tags.md | d6fe17ab69e9430564dc550ac7122b01a09ec6425d00d707e8422b036da646bd |
 | 06-issues/tn-201-mpris-media-capability.md | 51fc2d30bf287504f7db781f668afec530a137a172a5ebe4c557e03bb20c30f3 |
 | 06-issues/tn-202-linux-embedder.md | 0e057fcb6de173986877d009a16f112f7189fe36ed4695fdeb647e76f9fb18ed |
-| 06-issues/tn-203-android-accessibility-tree-and-tap-crash.md | e4ebf5db67822dc1d7e6fe0b3d915be26fd1968dee296f976e9652a4c64c0e77 |
-| 06-issues/tn-204-tenun-run-android-command-and-cli-executable.md | 5368321160f3670c958c5678a200635a339dbb3dc01291bc56fe76025f9a15b5 |
+| 06-issues/tn-203-android-accessibility-tree-and-tap-crash.md | 0e0ba17fd527d3631c83ce0fb6659bae903adf84ac59a6ab693c36d1a412a9d4 |
+| 06-issues/tn-204-tenun-run-android-command-and-cli-executable.md | 4d184dc122dbb751443f79a564451d9b2c998d4c7336a61c9aad500faf40ed91 |
 | 07-agent/agent-execution-protocol.md | 2cab647a3c3b0e30bd8219845c7cbd0d63a6406786c2f35a9d5a94f3319f2b22 |
 | 07-agent/evidence-packet-template.md | fae643c417903e52b95b8850e790f2b976960de3109652deaf6501a824580741 |
 | 07-agent/multi-agent-coordination.md | 756564f12a87a4737d72c4f8c1798e2e0dcb8aea616334cc3973eeba17838cb7 |

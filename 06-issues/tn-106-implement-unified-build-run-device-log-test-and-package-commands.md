@@ -24,6 +24,18 @@ depends_on:
 | Suggested size | One focused worktree and PR |
 | Gate impact | Milestone/gate critical |
 
+## Scope note (2026-12-15 — still open)
+
+Part of the scope in this issue's title shipped without it: the Android
+build, run, and package path landed as TN-204 (`tenun run android`,
+PR #295, `22ac1ff`) with a tested 0/1/2 exit-code contract. TN-204
+originally named this issue as a dependency; that was removed when
+TN-204 closed, because TN-204 is a slice of this scope and did not need
+it finished first. The rest of the required outcome — both platforms,
+the log and test commands, and machine-readable diagnostics — was not
+covered by TN-204 and has not been assessed against this issue. The
+status stays `ready`.
+
 ## Required outcome
 
 CLI orchestrates both platforms with stable exit codes and machine-readable diagnostics.
