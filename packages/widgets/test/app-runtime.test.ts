@@ -15,6 +15,7 @@ import {
   Column,
   GestureDetector,
   Text,
+  installHostHandoff,
 } from "../src/index";
 
 const theme = {
@@ -161,6 +162,85 @@ describe("ApplicationRuntime — execution contract", () => {
     expect(target.route()).toBe("other");
     expect(JSON.stringify(target.render().scene)).toContain("other untouched");
     expect((target.exportState().states.counter as CounterState).count).toBe(1);
+  });
+
+  describe("object snapshots", () => {
+    interface CartState {
+      cart: { items: { quantity: number }[] };
+    }
+
+    function cartRuntime() {
+      return makeRuntime({ initial: "cart" }, {
+        cart: defineScreen({
+          name: "Cart",
+          initialState: (): CartState => ({ cart: { items: [{ quantity: 0 }] } }),
+          actions: {
+            add: ({ state }: ScreenActionContext<CartState>) => {
+              state.cart.items[0]!.quantity++;
+              state.cart.items.push({ quantity: 1 });
+            },
+          },
+          view: ({ state }) => jsx(Text, { children: `items ${state.cart.items.length}` }) as never,
+        }),
+      });
+    }
+
+    test("exportState detaches nested objects and arrays from the live session", () => {
+      const runtime = cartRuntime();
+      const saved = runtime.exportState().states.cart as CartState;
+
+      runtime.push("add");
+      expect(saved.cart.items).toEqual([{ quantity: 0 }]);
+
+      saved.cart.items[0]!.quantity = 7;
+      saved.cart.items.push({ quantity: 7 });
+      expect(runtime.exportState().states.cart).toEqual({
+        cart: { items: [{ quantity: 1 }, { quantity: 1 }] },
+      });
+    });
+
+    test("restore isolates nested data when multiple runtimes use the same snapshot", () => {
+      const first = cartRuntime();
+      const second = cartRuntime();
+      const state: CartState = { cart: { items: [{ quantity: 0 }] } };
+      const snapshot = { route: "cart", states: { cart: state }, stateSchema: APPLICATION_STATE_SCHEMA };
+
+      first.restore(snapshot);
+      second.restore(snapshot);
+      first.push("add");
+      expect(state.cart.items).toEqual([{ quantity: 0 }]);
+      expect(second.exportState().states.cart).toEqual({ cart: { items: [{ quantity: 0 }] } });
+
+      state.cart.items[0]!.quantity = 7;
+      state.cart.items.push({ quantity: 7 });
+      expect(first.exportState().states.cart).toEqual({ cart: { items: [{ quantity: 1 }, { quantity: 1 }] } });
+      expect(second.exportState().states.cart).toEqual({ cart: { items: [{ quantity: 0 }] } });
+    });
+
+    test("optional data and host JSON encoding retain their existing behavior", () => {
+      const runtime = makeRuntime();
+      const custom = { toJSON() { return this === custom ? "custom" : "unexpected receiver"; } };
+      const accessor = { get value() { return this === accessor ? "accessor" : "unexpected receiver"; } };
+      const state = { count: 0, optional: undefined, items: [undefined, , null], date: new Date(0), custom, accessor };
+      runtime.restore({ states: { counter: state }, stateSchema: APPLICATION_STATE_SCHEMA });
+      const exported = runtime.exportState().states.counter as typeof state;
+      expect(Object.prototype.hasOwnProperty.call(exported, "optional")).toBe(true);
+      expect(0 in exported.items).toBe(true);
+      expect(1 in exported.items).toBe(false);
+
+      const handoff = installHostHandoff({ app: runtime });
+      expect(handoff.dispatch("__TENUN_EXPORT", "")).toBe(JSON.stringify({
+        route: "counter",
+        states: {
+          counter: {
+            count: 0, items: [null, null, null], date: "1970-01-01T00:00:00.000Z", custom: "custom",
+            accessor: { value: "accessor" },
+          },
+        },
+        stateSchema: APPLICATION_STATE_SCHEMA,
+      }));
+      handoff.dispose();
+    });
   });
 
   test("restore with ignoreUnknownScreens tolerates screens a newer bundle removed", () => {
@@ -533,6 +613,25 @@ describe("ApplicationRuntime — fail-closed contract", () => {
     runtime.render(); // repopulates the table
     runtime.dispatch("TAP", { id: firstTapId(runtime) });
     expect((runtime.exportState().states.counter as CounterState).count).toBe(41);
+  });
+
+  test("restore leaves existing sessions and taps intact if a later state cannot be read", () => {
+    const runtime = makeRuntime();
+    const id = firstTapId(runtime);
+    const snapshot = {
+      route: "other",
+      states: {
+        counter: { count: 99 },
+        get other() { throw new Error("unreadable state"); },
+      },
+      stateSchema: APPLICATION_STATE_SCHEMA,
+    };
+
+    expect(() => runtime.restore(snapshot)).toThrow("unreadable state");
+    expect(runtime.route()).toBe("counter");
+    expect(runtime.exportState().states).toEqual({ counter: { count: 0 } });
+    runtime.dispatch("TAP", { id });
+    expect(runtime.exportState().states.counter).toEqual({ count: 1 });
   });
 
   test("navigate invalidates the previous scene's tap table", () => {
