@@ -43,3 +43,7 @@ Supported concurrency policies are deliberately small:
 - `parallel` — explicit and bounded; caller handles result ordering.
 
 Controller disposal cancels owned effects. A stale completion cannot mutate a newer controller generation.
+
+## Payloads at the call site
+
+`view({ state, actions })` hands the view one dispatcher per action, typed from that action's input. The payload may be omitted only when the input type itself includes `undefined`. A required-payload action therefore cannot be called without one, or be passed to a no-argument callback such as `Button`'s `onPress`; wrap it (`onPress={() => actions.save(draft)}`) or bind it to a callback that supplies the payload (`onChanged={actions.changePlanTitle}`). This is a compile-time contract; the runtime does not check payloads.
