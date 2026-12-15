@@ -1377,26 +1377,38 @@ function flexLayout(ctx: InternalContext, node: AnyNode, bounds: Constraints, ax
     : measure(ctx, kid, childBounds()));
   const gaps = nonnegative(gap * Math.max(kids.length - 1, 0), "combined gaps");
 
-  // Preserve the prototype's documented wrapping/shrink behavior for a Row
-  // without Expanded. Bounded vertical flex never shrinks intrinsic content.
-  if (horizontal && flexSum === 0) {
+  // Only bounded Rows without Expanded may shrink their natural children.
+  if (horizontal && flexSum === 0 && Number.isFinite(mainMax)) {
     const available = Math.max(mainMax - gaps, 0);
     const natural = frames.reduce((sum, frame) => sum + frame.w, 0);
-    let excess = natural - available;
-    if (excess > 0) {
-      const shrinkable = kids.map((kid, index) => ({ kid, index }))
-        .filter(({ kid }) => kid.kind === "text" || kid.kind === "column" || kid.kind === "row");
-      const total = shrinkable.reduce((sum, entry) => sum + frames[entry.index]!.w, 0);
-      for (const entry of shrinkable) {
-        const previous = frames[entry.index]!;
-        const share = total > 0 ? previous.w / total : 1 / shrinkable.length;
-        const reduced = Math.max(previous.w - excess * share, Math.min(96, previous.w));
-        const taken = previous.w - reduced;
-        if (taken > 0) {
-          frames[entry.index] = measure(ctx, entry.kid, { ...childBounds(), maxW: reduced });
-          excess -= taken;
+    if (natural > available) {
+      const floor = 96; // Floor on the wrap cap, not on the measured width.
+      const shrinkable: { index: number; width: number }[] = [];
+      let fixed = 0;
+      frames.forEach(({ w }, index) => {
+        const kind = kids[index]!.kind;
+        if (w > floor && (kind === "text" || kind === "column" || kind === "row")) {
+          shrinkable.push({ index, width: w });
+        } else {
+          fixed += w;
         }
-        if (excess <= 0) break;
+      });
+      shrinkable.sort((a, b) => a.width - b.width);
+      let weight = nonnegative(shrinkable.reduce((sum, { width }) => sum + width, 0), "combined child size");
+      let budget = Math.max(available - fixed, 0);
+      if (budget < weight) {
+        // Reserve the common floor for the narrowest children first, then
+        // share the remaining budget by original width. Each child is
+        // considered once before remeasurement; impossible budgets keep overflowing.
+        for (const { width } of shrinkable) {
+          if (budget === 0 || budget * (width / weight) >= floor) break;
+          budget = Math.max(budget - floor, 0);
+          weight -= width;
+        }
+        for (const { index, width } of shrinkable) {
+          const maxW = Math.max(floor, weight > 0 ? budget * (width / weight) : 0);
+          if (maxW < width) frames[index] = measure(ctx, kids[index]!, { ...childBounds(), maxW });
+        }
       }
     }
   }
