@@ -142,10 +142,17 @@ class DiscoveryBridgeTest {
         assertTrue(pending.getBoolean("pending"))
         assertTrue(fixture.dispatch("cancel").getBoolean("ok"))
         val settled = fixture.awaitResult(10_000)
-        assertNotNull(settled)
-        assertFalse(settled!!.getBoolean("ok"))
-        val kind = settled.getJSONObject("failure").getString("kind")
-        assertTrue("unexpected failure kind $kind", kind == "cancelled" || kind == "unavailable")
+        assertNotNull("cancelled browse never settled; events=${fixture.events()}", settled)
+        // Both orderings settle legitimately: cancel first rejects with
+        // cancelled/unavailable; browseStarted first resolves ok=true and
+        // the cancel then silences the live browse (the frozen contract,
+        // pinned by the platform unit test "cancelling AFTER the browse
+        // started silences it too"). What must never happen is delivery
+        // after the cancel — asserted by the quiet check below.
+        if (!settled!!.getBoolean("ok")) {
+            val kind = settled.getJSONObject("failure").getString("kind")
+            assertTrue("unexpected failure kind $kind in $settled", kind == "cancelled" || kind == "unavailable")
+        }
 
         val eventsBefore = fixture.events().size
         val quiet = fixture.awaitQuiet(3_000, eventsBefore)
