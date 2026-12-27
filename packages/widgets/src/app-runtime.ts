@@ -801,17 +801,7 @@ export class ApplicationRuntime {
     }
     if (normalized === "TEXT_EDIT") {
       const edit = validateTextEditEvent(payload);
-      const field = this.requireTextInput(edit);
-      if (this.sceneAcceptanceActive) {
-        // The controller can write a new value without a host repaint. Read
-        // that value without adopting the latest layout's callbacks, focus or
-        // bindings: only the accepted field can receive the edit.
-        const live = this.lowerCurrentScreen(() => undefined).textFields.find(({ props }) => props.id === edit.id);
-        if (!live) throw new TextInputError("STALE_TEXT_SESSION", "Text input field is no longer present");
-        if (live.props.value !== field.props.value) {
-          throw new TextInputError("STALE_TEXT_REVISION", "Controlled text changed since the accepted scene");
-        }
-      }
+      const field = this.requireTextInput(edit, true);
       // Numeric-intent fields fail closed on out-of-contract content (a paste or
       // IME leaking letters into a number field). The draft is not adopted; the
       // handoff republishes authority so the host resyncs its editable.
@@ -838,7 +828,7 @@ export class ApplicationRuntime {
     }
     if (normalized === "TEXT_BLUR" || normalized === "TEXT_SUBMIT") {
       const identity = validateTextInputIdentity(payload);
-      const field = this.requireTextInput(identity);
+      const field = this.requireTextInput(identity, normalized === "TEXT_SUBMIT");
       this.endTextInput();
       if (normalized === "TEXT_SUBMIT") {
         // Plan A2: "next" advances focus to the following editable field in
@@ -930,10 +920,11 @@ export class ApplicationRuntime {
     }
   }
 
-  private requireTextInput(identity: TextInputIdentity): TextFieldBinding {
+  private requireTextInput(identity: TextInputIdentity, checkLive: boolean): TextFieldBinding {
     let fields: Map<string, TextFieldBinding>;
     let published: TextInputSessionState | undefined;
-    if (this.sceneAcceptanceActive || identity.sceneGen !== undefined) {
+    const versioned = this.sceneAcceptanceActive || identity.sceneGen !== undefined;
+    if (versioned) {
       const accepted = this.acceptedBindings;
       if (!accepted || accepted.route !== this.current ||
           (identity.sceneGen !== undefined && identity.sceneGen !== accepted.sceneGen)) {
@@ -957,6 +948,17 @@ export class ApplicationRuntime {
     }
     if (published.revision !== identity.baseRevision || active.revision !== identity.baseRevision) {
       throw new TextInputError("STALE_TEXT_REVISION", "Text input callback does not match the authoritative revision");
+    }
+    if (checkLive && versioned) {
+      // The controller can change without a host repaint. Inspect the live
+      // descriptor without adopting its callbacks or changing scene ownership.
+      const live = this.lowerCurrentScreen(() => undefined).textFields.find(({ props }) => props.id === identity.id)?.descriptor;
+      if (!live?.focused || live.sessionId !== identity.sessionId) {
+        throw new TextInputError("STALE_TEXT_SESSION", "Text input field is no longer editable");
+      }
+      if (live.revision !== identity.baseRevision) {
+        throw new TextInputError("STALE_TEXT_REVISION", "Controlled text changed since the accepted scene");
+      }
     }
     return field;
   }

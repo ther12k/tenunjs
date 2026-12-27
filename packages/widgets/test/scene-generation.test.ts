@@ -201,18 +201,18 @@ describe("P1-01 scene generation ownership", () => {
 });
 
 function editorFixture(headless = false) {
-  const state = { mode: "A", value: "initial", readOnly: false };
+  const state = { mode: "A", value: "initial", readOnly: false, visible: true };
   const edits: string[] = [];
   const submits: string[] = [];
   const main = defineScreen({
     name: "Main", initialState: () => state, actions: {},
     view: () => {
       const { mode, value, readOnly } = state;
-      return jsx(TextField, {
+      return state.visible ? jsx(TextField, {
         id: "title", value, readOnly,
         onChanged: (text: string) => { edits.push(mode); state.value = text; },
         onSubmitted: () => submits.push(mode),
-      });
+      }) : jsx(Text, { children: "No editor" });
     },
   });
   const app = new ApplicationRuntime({ screens: { main }, initial: "main", theme });
@@ -263,18 +263,50 @@ describe("accepted text scene ownership", () => {
     expect(f.submits).toEqual(["B"]); // C captured mode B, not the later, rejected D
   });
 
-  test("a rejected readOnly candidate does not end the retained editable session", () => {
+  test("unannounced readOnly blocks edits even while the old scene is retained", () => {
     const f = editorFixture();
     const a = f.focus();
     f.state.readOnly = true;
-    f.app.setLocale("id-ID");
+    expect(() => f.edit(a, "must not edit")).toThrow("STALE_TEXT_SESSION");
     const b = f.scene();
-    expect(f.field(b).focused).toBe(false);
+    expect(f.field(b)).toMatchObject({ focused: false, readOnly: true });
     f.ack(b, "rejected");
-    f.edit(a, "still editable");
+    expect(() => f.edit(a, "still must not edit")).toThrow("STALE_TEXT_SESSION");
+    expect(f.edits).toEqual([]);
+    expect(f.state.value).toBe("initial");
+    expect(f.app.acceptedSceneGen()).toBe(a.sceneGen);
+
+    // The probe did not adopt the rejected scene or end A's session.
+    f.state.readOnly = false;
+    f.edit(a, "editable again");
     expect(f.edits).toEqual(["A"]);
-    expect(f.state.value).toBe("still editable");
+    expect(f.state.value).toBe("editable again");
   });
+
+  test.each(["removed", "readOnly", "new value"] as const)(
+    "unannounced %s blocks submit without running either callback", (change) => {
+      const f = editorFixture();
+      const a = f.focus();
+      f.state.mode = "B";
+      if (change === "removed") f.state.visible = false;
+      else if (change === "readOnly") f.state.readOnly = true;
+      else f.state.value = "server overwrite";
+      expect(() => f.send("TEXT_SUBMIT", f.identity(a))).toThrow(
+        change === "new value" ? "STALE_TEXT_REVISION" : "STALE_TEXT_SESSION",
+      );
+      expect(f.submits).toEqual([]);
+      expect(f.app.acceptedSceneGen()).toBe(a.sceneGen);
+      const b = f.scene();
+      if (change === "new value") {
+        expect(f.field(b)).toMatchObject({ text: "server overwrite", revision: f.field(a).revision + 1 });
+        expect(f.ack(b).applied).toBe(true);
+        f.send("TEXT_SUBMIT", f.identity(b));
+        expect(f.submits).toEqual(["B"]);
+      } else {
+        expect(b.ops.some((op) => op.op === "text-input" && op.focused)).toBe(false);
+      }
+    },
+  );
 
   test("a late acknowledgment cannot roll back an intervening text edit", () => {
     const f = editorFixture();

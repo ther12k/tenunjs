@@ -1,10 +1,13 @@
 package id.my.tenun.embedder
 
 import android.os.SystemClock
+import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
+import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.json.JSONObject
@@ -243,6 +246,68 @@ class DisplayListTextInputTest {
                 view.engine = null
                 first.destroy()
                 second.destroy()
+            }
+        }
+    }
+
+    @Test
+    fun retainedLegacyConnectionCannotForwardWindowKeysIntoTheReplacementEditor() {
+        val scenario = ActivityScenario.launch(MainActivity::class.java)
+        lateinit var view: TenunSurfaceView
+        val engines = mutableListOf<TenunEngine>()
+        lateinit var old: InputConnection
+        var deleteKeys = 0
+        try {
+            scenario.onActivity { activity ->
+                view = TenunSurfaceView(activity)
+                val legacy = TenunEngine(LEGACY_BUNDLE.toByteArray(Charsets.UTF_8)).also { engines.add(it) }
+                val match = ViewGroup.LayoutParams.MATCH_PARENT
+                activity.addContentView(view, ViewGroup.LayoutParams(match, match))
+                assertTrue(view.requestFocus())
+                view.setOnKeyListener { _, keyCode, event ->
+                    if (keyCode == KeyEvent.KEYCODE_DEL && event.action == KeyEvent.ACTION_DOWN) deleteKeys++
+                    false
+                }
+                view.engine = legacy
+            }
+            instrumentation.waitForIdleSync()
+            scenario.onActivity {
+                old = connection(view)
+                // A live legacy connection can still forward keys. Don't use
+                // its return value: BaseInputConnection reports false even when it sends.
+                old.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL))
+                old.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL))
+            }
+            instrumentation.waitForIdleSync()
+            scenario.onActivity {
+                assertEquals(1, deleteKeys)
+                val replacement = TenunEngine(BUNDLE.toByteArray(Charsets.UTF_8)).also { engines.add(it) }
+                view.engine = replacement
+            }
+            instrumentation.waitForIdleSync()
+            scenario.onActivity {
+                connection(view) // install the current display-list key target
+                assertFalse(old.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL)))
+                assertFalse(old.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL)))
+                assertFalse(old.performEditorAction(EditorInfo.IME_ACTION_DONE))
+                assertFalse(old.setComposingRegion(0, 0))
+                assertFalse(old.finishComposingText())
+            }
+            instrumentation.waitForIdleSync()
+            scenario.onActivity {
+                assertEquals("no stale key reached the view", 1, deleteKeys)
+                assertEquals("A😀BC", descriptor(view).text)
+                assertEquals(0L, descriptor(view).revision)
+                assertTrue(descriptor(view).focused)
+            }
+        } finally {
+            try {
+                scenario.onActivity {
+                    if (engines.isNotEmpty()) view.engine = null
+                    engines.forEach { it.destroy() }
+                }
+            } finally {
+                scenario.close()
             }
         }
     }

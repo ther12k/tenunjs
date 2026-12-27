@@ -6,10 +6,12 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
+import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
+import android.text.Editable
 import android.text.InputType
 import android.util.AttributeSet
 import android.util.Log
@@ -25,6 +27,7 @@ import android.view.accessibility.AccessibilityNodeProvider
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputContentInfo
 import android.view.inputmethod.InputMethodManager
 import org.json.JSONObject
 
@@ -587,8 +590,11 @@ class TenunSurfaceView @JvmOverloads constructor(
         outAttrs.imeOptions = EditorInfo.IME_ACTION_DONE
 
         return object : BaseInputConnection(this, true) {
+            private fun isCurrent(): Boolean =
+                generation == legacyInputGeneration && legacyInputEngine() === owner
+
             private fun editField(edit: (EditableFieldState) -> Unit): Boolean {
-                if (generation != legacyInputGeneration || legacyInputEngine() !== owner) return false
+                if (!isCurrent()) return false
                 edit(getActiveFieldState())
                 dispatchActiveFieldChange(owner)
                 redraw()
@@ -603,6 +609,28 @@ class TenunSurfaceView @JvmOverloads constructor(
 
             override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean =
                 editField { it.deleteSurrounding(beforeLength) }
+
+            // The base class forwards key events and rich content to the
+            // window/view, not to the engine captured by this connection.
+            override fun sendKeyEvent(event: KeyEvent): Boolean =
+                isCurrent() && super.sendKeyEvent(event)
+
+            override fun performEditorAction(actionCode: Int): Boolean =
+                isCurrent() && super.performEditorAction(actionCode)
+
+            override fun commitContent(inputContentInfo: InputContentInfo, flags: Int, opts: Bundle?): Boolean =
+                isCurrent() && super.commitContent(inputContentInfo, flags, opts)
+
+            // Other inherited editing methods (selection, replacement,
+            // code-point deletion, etc.) must not access even the local buffer
+            // once this connection is retired. These two report success even
+            // without a buffer in the base class, so guard them explicitly.
+            override fun getEditable(): Editable? = if (isCurrent()) super.getEditable() else null
+
+            override fun finishComposingText(): Boolean = isCurrent() && super.finishComposingText()
+
+            override fun setComposingRegion(start: Int, end: Int): Boolean =
+                isCurrent() && super.setComposingRegion(start, end)
         }
     }
 
