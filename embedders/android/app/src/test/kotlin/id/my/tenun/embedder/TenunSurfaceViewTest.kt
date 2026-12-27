@@ -301,6 +301,26 @@ class TenunSurfaceViewTest {
     }
 
     @Test
+    fun testVersionedSceneKeepsItsSourceUntilReplacementAcknowledges() {
+        val holder = SceneHolder()
+        val a = Any()
+        val b = Any()
+        val scene = """{"tenun":"display-list","version":1,"sceneGen":1,"ops":[],"taps":[]}"""
+        var acks = 0
+        assertEquals(SceneHolder.Outcome.APPLIED, holder.apply(scene, a) { acks++; it == 1L })
+        assertTrue(holder.isOwnedBy(a))
+        assertEquals(SceneHolder.Outcome.APPLIED, holder.apply(scene, a) { acks++; false })
+        assertEquals(1, acks) // exact recovery replay needs no duplicate ack
+        assertEquals(SceneHolder.Outcome.REJECTED, holder.apply(scene, b) { acks++; false })
+        assertEquals(2, acks) // even identical bytes from B must be acknowledged by B
+        assertTrue(holder.isOwnedBy(a))
+        assertFalse(holder.isOwnedBy(b))
+        assertEquals(SceneHolder.Outcome.APPLIED, holder.apply(scene, b) { it == 1L })
+        assertFalse(holder.isOwnedBy(a))
+        assertTrue(holder.isOwnedBy(b))
+    }
+
+    @Test
     fun testMalformedSceneGenerationRejectsWholeScene() {
         val holder = SceneHolder()
         for (bad in listOf("\"41\"", "0", "-1", "1.5")) {

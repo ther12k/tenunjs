@@ -53,6 +53,8 @@ export interface TextInputIdentity {
   readonly id: string;
   readonly sessionId: number;
   readonly baseRevision: number;
+  /** Host's accepted scene generation; absent on legacy/unversioned paths. */
+  readonly sceneGen?: number;
 }
 
 export interface TextEditEvent extends TextInputIdentity, TextEditingValue {}
@@ -185,10 +187,11 @@ function editingValue(value: Record<string, unknown>, code: TextInputErrorCode):
 
 export function validateTextInputIdentity(value: unknown): Readonly<TextInputIdentity> {
   if (!record(value)) fail("INVALID_TEXT_EDIT", "text input event must be an object");
-  const { id, sessionId, baseRevision } = value;
+  const { id, sessionId, baseRevision, sceneGen } = value;
   return Object.freeze({ id: identifier(id, "INVALID_TEXT_EDIT"),
     sessionId: integer(sessionId, 1, "INVALID_TEXT_EDIT", "sessionId"),
-    baseRevision: integer(baseRevision, 0, "INVALID_TEXT_EDIT", "baseRevision") });
+    baseRevision: integer(baseRevision, 0, "INVALID_TEXT_EDIT", "baseRevision"),
+    ...(sceneGen === undefined ? {} : { sceneGen: integer(sceneGen, 1, "INVALID_TEXT_EDIT", "sceneGen") }) });
 }
 
 export function validateTextEditEvent(value: unknown): Readonly<TextEditEvent> {

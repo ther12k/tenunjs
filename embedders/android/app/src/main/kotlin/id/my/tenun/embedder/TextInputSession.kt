@@ -83,10 +83,11 @@ data class TextInputDescriptor(
         focused && !readOnly && id == previous.id && sessionId == previous.sessionId &&
             revision == previous.revision + 1 && value() == proposed
 
-    fun eventIdentity(): JSONObject = JSONObject()
+    fun eventIdentity(sceneGen: Long? = null): JSONObject = JSONObject()
         .put("id", id)
         .put("sessionId", sessionId)
         .put("baseRevision", revision)
+        .apply { if (sceneGen != null) put("sceneGen", sceneGen) }
 
     companion object {
         private const val MAX_SAFE_INTEGER = 9007199254740991L

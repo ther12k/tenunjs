@@ -102,6 +102,14 @@ export interface SceneAcceptanceResult {
   readonly applied: boolean;
 }
 
+interface SceneBindings {
+  route: string;
+  tapRuns: Array<() => void>;
+  textFields: Map<string, TextFieldBinding>;
+  textInput: TextInputSessionState | undefined;
+  textInputEpoch: number;
+}
+
 export interface ApplicationRender {
   readonly scene: DisplayListScene;
   /**
@@ -313,15 +321,14 @@ export class ApplicationRuntime {
    * the explicit old-host compatibility path, with no generation claim.
    */
   private nextSceneGen = 1;
-  private acceptedBindings:
-    | { sceneGen: number; route: string; tapRuns: Array<() => void> }
-    | undefined;
-  private readonly pendingBindings = new Map<
-    number,
-    { route: string; tapRuns: Array<() => void> }
-  >();
+  private acceptedBindings: (SceneBindings & { sceneGen: number }) | undefined;
+  private readonly pendingBindings = new Map<number, SceneBindings>();
+  private sceneAcceptanceActive = false;
   private textFields = new Map<string, TextFieldBinding>();
   private activeTextInput: TextInputSessionState | undefined;
+  // A late acceptance must not undo an edit, focus transfer or blur that
+  // ran after the candidate was rendered.
+  private textInputEpoch = 0;
   private nextTextSessionId = 1;
   private readonly staleListeners = new Set<() => void>();
   /** TN-169: stamped onto the next rendered scene, then cleared. */
@@ -661,23 +668,25 @@ export class ApplicationRuntime {
     const effective = this.imeInset > 0 && typeof base === "object"
       ? { width: base.width, height: Math.max(1, base.height - this.imeInset) }
       : base;
+    let fields: Map<string, TextFieldBinding>;
     const { scene, semanticScene, tapRuns, textFields } = layoutScreen(this.theme, tree, effective, {
       active: this.activeTextInput,
-      focus: (id) => this.focusTextInput(id),
+      focus: (id) => this.focusTextInput(fields.get(id)),
     }, {
       palette: this.slotPalette,
       locale: this.locale,
       textScale: this.textScale,
       platform: this.platform,
     });
-    // Adopt the whole rendered field table only after layout succeeded. A
-    // removed/read-only field ends its activation; ordinary rerenders keep it.
-    this.textFields = new Map(textFields.map((binding) => [binding.props.id, binding]));
+    fields = new Map(textFields.map((binding) => [binding.props.id, binding]));
     const focused = textFields.find((binding) => binding.descriptor.focused)?.descriptor;
-    this.activeTextInput = focused ? {
+    const textInput = focused ? {
       id: focused.id, sessionId: focused.sessionId, revision: focused.revision,
       text: focused.text, selection: focused.selection, composing: focused.composing,
     } : undefined;
+    this.textFields = fields;
+    // Old hosts have no ack; retain eager reconciliation for that path only.
+    if (!this.sceneAcceptanceActive) this.activeTextInput = textInput;
     this.lastTapRuns = tapRuns;
     // P1-01: this render PROPOSES a candidate generation; it does not
     // publish. The accepted bindings stay authoritative for
@@ -689,7 +698,8 @@ export class ApplicationRuntime {
       throw new ApplicationRuntimeError("INVALID_VIEW", "scene generations are exhausted");
     }
     this.nextSceneGen++;
-    this.pendingBindings.set(sceneGen, { route: this.current, tapRuns });
+    this.pendingBindings.set(sceneGen, { route: this.current, tapRuns, textFields: fields, textInput,
+      textInputEpoch: this.textInputEpoch });
     while (this.pendingBindings.size > 8) {
       const oldest = this.pendingBindings.keys().next().value as number;
       this.pendingBindings.delete(oldest);
@@ -716,7 +726,16 @@ export class ApplicationRuntime {
     if (candidate === undefined || (this.acceptedBindings !== undefined && sceneGen <= this.acceptedBindings.sceneGen)) {
       return { sceneGen, status: "accepted", applied: false };
     }
-    this.acceptedBindings = { sceneGen, route: candidate.route, tapRuns: candidate.tapRuns };
+    if (candidate.textInputEpoch !== this.textInputEpoch) {
+      this.pendingBindings.delete(sceneGen);
+      return { sceneGen, status: "accepted", applied: false };
+    }
+    this.sceneAcceptanceActive = true;
+    this.acceptedBindings = { ...candidate, sceneGen };
+    // Once the host has accepted removal/readOnly, no pending proposal
+    // rendered before that cancellation can resurrect its session.
+    if (this.activeTextInput && !candidate.textInput) this.endTextInput();
+    else this.activeTextInput = candidate.textInput;
     for (const gen of [...this.pendingBindings.keys()]) {
       if (gen <= sceneGen) this.pendingBindings.delete(gen);
     }
@@ -731,6 +750,7 @@ export class ApplicationRuntime {
   rejectScene(sceneGen: number, diagnostic?: string): SceneAcceptanceResult {
     this.assertLive();
     const applied = this.pendingBindings.delete(sceneGen);
+    if (applied) this.sceneAcceptanceActive = true;
     return diagnostic === undefined
       ? { sceneGen, status: "rejected", applied }
       : { sceneGen, status: "rejected", diagnostic, applied };
@@ -779,9 +799,6 @@ export class ApplicationRuntime {
     }
     if (normalized === "TEXT_EDIT") {
       const edit = validateTextEditEvent(payload);
-      // Controller state can change without a subscribed host repaint. Resolve
-      // that newer value/removal/readOnly state before accepting an old IME echo.
-      this.render();
       const field = this.requireTextInput(edit);
       // Numeric-intent fields fail closed on out-of-contract content (a paste or
       // IME leaking letters into a number field). The draft is not adopted; the
@@ -793,6 +810,7 @@ export class ApplicationRuntime {
         id: edit.id, sessionId: edit.sessionId, revision: nextTextRevision(previous.revision),
         text: edit.text, selection: edit.selection, composing: edit.composing,
       };
+      this.textInputEpoch++;
       this.activeTextInput = next;
       if (edit.text !== previous.text) {
         try {
@@ -808,7 +826,6 @@ export class ApplicationRuntime {
     }
     if (normalized === "TEXT_BLUR" || normalized === "TEXT_SUBMIT") {
       const identity = validateTextInputIdentity(payload);
-      this.render();
       const field = this.requireTextInput(identity);
       this.endTextInput();
       if (normalized === "TEXT_SUBMIT") {
@@ -868,18 +885,19 @@ export class ApplicationRuntime {
     throw new ApplicationRuntimeError("UNKNOWN_ACTION", `unknown dispatch verb "${action}"`);
   }
 
-  private focusTextInput(id: string): void {
+  private focusTextInput(field: TextFieldBinding | undefined): void {
     this.assertLive();
-    const field = this.textFields.get(id);
     if (!field || field.props.readOnly) {
-      throw new TextInputError("STALE_TEXT_SESSION", `TextField "${id}" is not editable in the current scene`);
+      throw new TextInputError("STALE_TEXT_SESSION", "TextField is not editable in this scene");
     }
+    const id = field.props.id;
     if (this.activeTextInput?.id === id) return;
     const sessionId = this.nextTextSessionId;
     if (!Number.isSafeInteger(sessionId)) {
       throw new TextInputError("INVALID_TEXT_EDIT", "Text input session identities are exhausted");
     }
     this.nextTextSessionId++;
+    this.textInputEpoch++;
     const text = field.props.value;
     this.activeTextInput = { id, sessionId, revision: 0, text,
       selection: { base: text.length, extent: text.length }, composing: null };
@@ -894,20 +912,38 @@ export class ApplicationRuntime {
     for (let cursor = origin + 1; cursor < ids.length; cursor++) {
       const candidate = this.textFields.get(ids[cursor]!);
       if (candidate && !candidate.props.readOnly) {
-        this.focusTextInput(ids[cursor]!);
+        this.focusTextInput(candidate);
         return;
       }
     }
   }
 
   private requireTextInput(identity: TextInputIdentity): TextFieldBinding {
+    let fields: Map<string, TextFieldBinding>;
+    let published: TextInputSessionState | undefined;
+    if (this.sceneAcceptanceActive || identity.sceneGen !== undefined) {
+      const accepted = this.acceptedBindings;
+      if (!accepted || accepted.route !== this.current ||
+          (identity.sceneGen !== undefined && identity.sceneGen !== accepted.sceneGen)) {
+        throw new TextInputError("STALE_TEXT_SESSION", "Text input callback does not belong to the accepted scene");
+      }
+      fields = accepted.textFields;
+      published = accepted.textInput;
+    } else {
+      // Legacy callers have no acceptance boundary. Reconcile unannounced
+      // controller overwrites/removal/readOnly state before an old IME echo.
+      this.render();
+      fields = this.textFields;
+      published = this.activeTextInput;
+    }
     const active = this.activeTextInput;
-    const field = this.textFields.get(identity.id);
-    if (!active || active.id !== identity.id || active.sessionId !== identity.sessionId ||
+    const field = fields.get(identity.id);
+    if (!published || published.id !== identity.id || published.sessionId !== identity.sessionId ||
+        !active || active.id !== identity.id || active.sessionId !== identity.sessionId ||
         !field || field.props.readOnly) {
       throw new TextInputError("STALE_TEXT_SESSION", "Text input callback belongs to an ended or different session");
     }
-    if (active.revision !== identity.baseRevision) {
+    if (published.revision !== identity.baseRevision || active.revision !== identity.baseRevision) {
       throw new TextInputError("STALE_TEXT_REVISION", "Text input callback does not match the authoritative revision");
     }
     return field;
@@ -916,6 +952,7 @@ export class ApplicationRuntime {
   private endTextInput(): void {
     // Composition already lives in the controlled string; ending a session
     // clears its transient ranges rather than inventing a rollback of app state.
+    this.textInputEpoch++;
     this.activeTextInput = undefined;
   }
 

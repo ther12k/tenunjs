@@ -515,11 +515,11 @@ export class WasherRuntime {
   /** Push-driven hosts repaint through this (BLE notifies, demo ticks,
    *  write failures — everything that mutates state outside a TAP). */
   /** P1-01: delegate host scene-acceptance to the public runtime. */
-  acceptScene(sceneGen: number): unknown {
+  acceptScene(sceneGen: number) {
     return this.app.acceptScene(sceneGen);
   }
 
-  rejectScene(sceneGen: number, diagnostic?: string): unknown {
+  rejectScene(sceneGen: number, diagnostic?: string) {
     return this.app.rejectScene(sceneGen, diagnostic);
   }
 

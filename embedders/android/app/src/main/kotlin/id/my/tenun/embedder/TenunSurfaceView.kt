@@ -80,13 +80,15 @@ class EditableFieldState {
  * rejected whole: the previously committed scene stays active INCLUDING its
  * hit regions, and no candidate op or tap ever becomes partially live.
  *
- * [hasRejection] with a null [current] means the FIRST candidate was
- * rejected: the view renders an explicit incompatible-bundle state rather
- * than falling back to the unrelated legacy notes screen.
+ * [hasRejection] with a null [current] means no scene could be installed:
+ * the view renders an incompatible-bundle state rather than falling back
+ * to the unrelated legacy notes screen.
  */
 class SceneHolder {
     var current: DisplayListScene? = null
         private set
+    private var owner: Any? = null
+    private var committedJson: String? = null
     var hasRejection: Boolean = false
         private set
 
@@ -96,15 +98,28 @@ class SceneHolder {
 
     enum class Outcome { APPLIED, REJECTED, NOT_A_DISPLAY_LIST }
 
-    fun apply(sceneJson: String): Outcome {
+    fun isOwnedBy(candidate: Any): Boolean = current != null && owner === candidate
+
+    fun apply(sceneJson: String, source: Any? = null, accept: (Long) -> Boolean = { true }): Outcome {
         return try {
             val parsed = DisplayListScene.parse(sceneJson)
-            if (parsed != null) {
-                current = parsed
-                Outcome.APPLIED
-            } else {
-                Outcome.NOT_A_DISPLAY_LIST
+            if (parsed == null) {
+                if (DisplayListScene.declaredSceneGen(sceneJson) != null) {
+                    throw SceneContractException("generation-stamped scene is not a display list")
+                }
+                return Outcome.NOT_A_DISPLAY_LIST
             }
+            val generation = parsed.sceneGen
+            // Recovery can replay the exact accepted bytes; don't ask the
+            // runtime to apply a duplicate ack. A generation alone is not
+            // an identity, especially across engines.
+            if (generation != null && (owner !== source || committedJson != sceneJson) && !accept(generation)) {
+                throw SceneContractException("scene generation $generation was not acknowledged")
+            }
+            current = parsed
+            owner = source
+            committedJson = sceneJson
+            Outcome.APPLIED
         } catch (e: SceneContractException) {
             hasRejection = true
             lastRejection = e.message
@@ -118,6 +133,8 @@ class SceneHolder {
      */
     fun clear() {
         current = null
+        owner = null
+        committedJson = null
         hasRejection = false
         lastRejection = null
     }
@@ -138,6 +155,8 @@ class TenunSurfaceView @JvmOverloads constructor(
             // A platform connection belongs to one engine, even if the next
             // bundle happens to allocate the same numeric session ID.
             endDisplayTextInput(notifyRuntime = false)
+            cancelLongPressTimer()
+            touchOwner = null
             field = value
             // TN-134: dispatch evidence is per-engine. Without this reset
             // the first-successful-dispatch hook fired once per VIEW
@@ -165,7 +184,7 @@ class TenunSurfaceView @JvmOverloads constructor(
             // Reflect the engine's already-committed scene (including the
             // JS-provided button label) before the first draw, so the view
             // renders the JavaScript application's initial state.
-            value?.getLatestScene()?.let { syncFromScene(it) }
+            value?.let { syncFromEngine(it) }
             if (isSurfaceValid) maybeDeliverViewport(width, height)
             maybeDeliverEnvironment()
             redraw()
@@ -206,6 +225,7 @@ class TenunSurfaceView @JvmOverloads constructor(
     private var dlScale = 1f
     private var scrollY = 0f
     private var maxScroll = 0f
+    private var touchOwner: TenunEngine? = null
     private var touchDownX = 0f
     private var touchDownY = 0f
     private var touchLastY = 0f
@@ -255,7 +275,7 @@ class TenunSurfaceView @JvmOverloads constructor(
             // are meaningless under the adopted bounds.
             scrollY = 0f
         }
-        syncFromScene(eng.getLatestScene())
+        syncFromEngine(eng)
     }
 
     private fun dispatchViewport(eng: TenunEngine, widthPx: Int, heightPx: Int): Boolean {
@@ -306,7 +326,7 @@ class TenunSurfaceView @JvmOverloads constructor(
         }
         environmentNegotiated = true
         lastEnvironmentJson = json
-        syncFromScene(eng.getLatestScene())
+        syncFromEngine(eng)
         redraw()
     }
 
@@ -330,7 +350,7 @@ class TenunSurfaceView @JvmOverloads constructor(
         if (!delivered) return false
         environmentNegotiated = true
         lastEnvironmentJson = json
-        syncFromScene(eng.getLatestScene())
+        syncFromEngine(eng)
         redraw()
         return true
     }
@@ -433,7 +453,7 @@ class TenunSurfaceView @JvmOverloads constructor(
         imeInsetNegotiated = true
         lastImeInset = logical
         reservedBottomInset = logical.toFloat()
-        syncFromScene(eng.getLatestScene())
+        syncFromEngine(eng)
         redraw()
     }
 
@@ -481,6 +501,7 @@ class TenunSurfaceView @JvmOverloads constructor(
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (sceneHolder.current != null) return onDisplayListTouch(event)
+        if (sceneHolder.hasRejection) return false
 
         if (event.action == MotionEvent.ACTION_UP) {
             val x = event.x
@@ -500,7 +521,7 @@ class TenunSurfaceView @JvmOverloads constructor(
                 // Trigger Add Entry action in engine
                 engine?.let { eng ->
                     val sceneJson = eng.dispatchAction("ADD_ENTRY")
-                    syncFromScene(sceneJson)
+                    syncFromScene(sceneJson, eng)
                     redraw()
                 }
                 return true
@@ -529,8 +550,8 @@ class TenunSurfaceView @JvmOverloads constructor(
     }
 
     override fun onCheckIsTextEditor(): Boolean = if (sceneHolder.current != null) {
-        textInputSession.current != null && engine?.isDisposed == false
-    } else engine?.isDisposed == false
+        textInputSession.current != null && displaySceneEngine() != null
+    } else !sceneHolder.hasRejection && engine?.isDisposed == false
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
         if (sceneHolder.current != null) {
@@ -555,6 +576,7 @@ class TenunSurfaceView @JvmOverloads constructor(
             textInputConnection = connection
             return connection
         }
+        if (sceneHolder.hasRejection) return null
         // The reference notes application retains its independent legacy path.
         outAttrs.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         outAttrs.imeOptions = EditorInfo.IME_ACTION_DONE
@@ -614,13 +636,21 @@ class TenunSurfaceView @JvmOverloads constructor(
             .toString()
         engine?.let { eng ->
             val sceneJson = eng.dispatchAction("SET_FIELD", payload)
-            syncFromScene(sceneJson)
+            syncFromScene(sceneJson, eng)
         }
     }
 
     fun syncFromScene(sceneJson: String) {
-        syncFromScene(sceneJson, editResponse = null)
+        syncFromScene(sceneJson, engine)
     }
+
+    internal fun syncFromEngine(source: TenunEngine) {
+        if (source !== engine || source.isDisposed) return
+        syncFromScene(source.getLatestScene(), source)
+    }
+
+    private fun displaySceneEngine(): TenunEngine? =
+        engine?.takeIf { !it.isDisposed && sceneHolder.isOwnedBy(it) }
 
     /**
      * P1-01: report the internal acceptance outcome for one candidate
@@ -629,26 +659,37 @@ class TenunSurfaceView @JvmOverloads constructor(
      * commits in response, so this cannot recurse the commit loop.
      * Legacy scenes (no sceneGen) get no ack — unversioned dispatch.
      */
-    private fun acknowledgeSceneResult(sceneGen: Long?, accepted: Boolean, diagnostic: String? = null) {
-        if (sceneGen == null) return
+    private fun acknowledgeSceneResult(source: TenunEngine?, sceneGen: Long?, accepted: Boolean, diagnostic: String? = null): Boolean {
+        if (sceneGen == null || source == null || source.isDisposed) return false
         val payload = JSONObject()
             .put("sceneGen", sceneGen)
             .put("status", if (accepted) "accepted" else "rejected")
         if (diagnostic != null) payload.put("diagnostic", diagnostic)
-        engine?.takeUnless { it.isDisposed }?.dispatchActionResult("__TENUN_SCENE_RESULT", payload.toString())
+        return try {
+            val result = source.dispatchActionResult("__TENUN_SCENE_RESULT", payload.toString()) ?: return false
+            JSONObject(result).opt("applied") == true
+        } catch (e: Exception) {
+            Log.w(TAG, "scene acknowledgment failed: ${e.message}")
+            false
+        }
     }
 
-    private fun syncFromScene(sceneJson: String, editResponse: TextEditResponse?): Boolean {
+    private fun syncFromScene(
+        sceneJson: String,
+        source: TenunEngine?,
+        editResponse: TextEditResponse? = null,
+        adoptTextInput: Boolean = true
+    ): Boolean {
+        if (engine !== source || source?.isDisposed == true) return false
         // Display-list scenes (gallery device bundle) take priority; the
         // legacy notes path stays authoritative for "root"-tree scenes.
         // A scene the host cannot render WHOLE (unsupported version or op
         // kind) is a compatibility failure: SceneHolder keeps the last
         // committed scene atomically — never a partial interface.
         val transitionSource = sceneHolder.current
-        when (sceneHolder.apply(sceneJson)) {
+        when (sceneHolder.apply(sceneJson, source) { acknowledgeSceneResult(source, it, accepted = true) }) {
             SceneHolder.Outcome.APPLIED -> {
                 val applied = sceneHolder.current!!
-                acknowledgeSceneResult(applied.sceneGen, accepted = true)
                 // TN-183: the scroll extent follows the commit, not the
                 // first draw — a laid-out-but-not-yet-drawn view clamps
                 // touch scrolls and transition snapshots against the new
@@ -661,13 +702,13 @@ class TenunSurfaceView @JvmOverloads constructor(
                 if (spec != null && transitionSource != null) {
                     beginRouteTransition(transitionSource, applied, spec)
                 }
-                adoptDisplayTextInput(applied, editResponse)
+                if (adoptTextInput) adoptDisplayTextInput(applied, editResponse)
                 onSemanticsCommitted(applied.semantics)
                 return true
             }
             SceneHolder.Outcome.REJECTED -> {
                 acknowledgeSceneResult(
-                    DisplayListScene.declaredSceneGen(sceneJson),
+                    source, DisplayListScene.declaredSceneGen(sceneJson),
                     accepted = false,
                     diagnostic = sceneHolder.lastRejection
                 )
@@ -678,53 +719,45 @@ class TenunSurfaceView @JvmOverloads constructor(
                 )
                 // The whole previous scene remains authoritative, including
                 // its platform editing value after an unaccepted local edit.
-                sceneHolder.current?.let { adoptDisplayTextInput(it, editResponse?.copy(accepted = false)) }
+                if (adoptTextInput) {
+                    sceneHolder.current?.let { adoptDisplayTextInput(it, editResponse?.copy(accepted = false)) }
+                }
                 return false
             }
-            SceneHolder.Outcome.NOT_A_DISPLAY_LIST -> {
-                // A generation-stamped scene that is not a display list is
-                // a rejected candidate, never a legacy acceptance.
-                acknowledgeSceneResult(
-                    DisplayListScene.declaredSceneGen(sceneJson),
-                    accepted = false,
-                    diagnostic = "not a display-list scene"
-                )
-                endDisplayTextInput(notifyRuntime = false)
-                sceneHolder.clear()
-                onSemanticsCommitted(null)
-            }
+            SceneHolder.Outcome.NOT_A_DISPLAY_LIST -> Unit
         }
         try {
             val root = JSONObject(sceneJson)
-            val children = root.optJSONObject("root")?.optJSONArray("children")
-            if (children != null) {
-                entries.clear()
-                for (i in 0 until children.length()) {
-                    val node = children.getJSONObject(i)
-                    when (node.optString("type")) {
-                        "input" -> {
-                            val f = node.optString("field")
-                            val v = node.optString("value")
-                            // The JS application clears its state only in
-                            // ADD_ENTRY, so an empty scene value against
-                            // non-empty local text means the entry was just
-                            // committed: clear the editing field.
-                            if (f == "title" && v.isEmpty() && titleField.displayText.isNotEmpty()) {
-                                titleField.reset()
-                            }
-                            if (f == "details" && v.isEmpty() && detailsField.displayText.isNotEmpty()) {
-                                detailsField.reset()
-                            }
+            val children = root.optJSONObject("root")?.optJSONArray("children") ?: return false
+            endDisplayTextInput(notifyRuntime = false)
+            sceneHolder.clear()
+            onSemanticsCommitted(null)
+            entries.clear()
+            for (i in 0 until children.length()) {
+                val node = children.getJSONObject(i)
+                when (node.optString("type")) {
+                    "input" -> {
+                        val f = node.optString("field")
+                        val v = node.optString("value")
+                        // The JS application clears its state only in
+                        // ADD_ENTRY, so an empty scene value against
+                        // non-empty local text means the entry was just
+                        // committed: clear the editing field.
+                        if (f == "title" && v.isEmpty() && titleField.displayText.isNotEmpty()) {
+                            titleField.reset()
                         }
-                        "listItem" -> {
-                            val t = node.optString("title")
-                            val d = node.optString("details")
-                            val itemText = if (d.isNotEmpty()) "$t - $d" else t
-                            entries.add(itemText)
+                        if (f == "details" && v.isEmpty() && detailsField.displayText.isNotEmpty()) {
+                            detailsField.reset()
                         }
-                        "button" -> {
-                            buttonLabel = node.optString("text")
-                        }
+                    }
+                    "listItem" -> {
+                        val t = node.optString("title")
+                        val d = node.optString("details")
+                        val itemText = if (d.isNotEmpty()) "$t - $d" else t
+                        entries.add(itemText)
+                    }
+                    "button" -> {
+                        buttonLabel = node.optString("text")
                     }
                 }
             }
@@ -738,17 +771,17 @@ class TenunSurfaceView @JvmOverloads constructor(
         context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
 
     private fun isCurrentTextInput(owner: TenunEngine, token: TextInputSessionState.Token): Boolean =
-        acceptsTextInput && engine === owner && !owner.isDisposed && textInputSession.accepts(token)
+        acceptsTextInput && displaySceneEngine() === owner && textInputSession.accepts(token)
 
     /** Whether a pending editor submit may still cross an intent-only
      *  restart: same logical session, same live engine, focused window. */
     private fun isPendingSubmitDeliverable(owner: TenunEngine, token: TextInputSessionState.Token): Boolean =
-        pendingSubmitContinuation && acceptsTextInput && engine === owner && !owner.isDisposed &&
+        pendingSubmitContinuation && acceptsTextInput && displaySceneEngine() === owner &&
             textInputSession.acceptsLogicalSession(token)
 
     /** Called only after native dispatch returns; never from tenun_host_call. */
     private fun adoptDisplayTextInput(scene: DisplayListScene, editResponse: TextEditResponse? = null) {
-        val owner = engine?.takeUnless { it.isDisposed }
+        val owner = displaySceneEngine()
         // TN-165: discovery sees focused descriptors nested inside scroll
         // regions too — root-only lookup left a TextField inside a
         // ScrollView with no editor session on a scene the contract accepts.
@@ -796,7 +829,7 @@ class TenunSurfaceView @JvmOverloads constructor(
     private fun dispatchTextEdit(owner: TenunEngine, token: TextInputSessionState.Token, value: TextInputValue): Boolean {
         if (!isCurrentTextInput(owner, token)) return false
         val input = textInputSession.current ?: return false
-        val payload = input.eventIdentity()
+        val payload = input.eventIdentity(sceneHolder.current?.sceneGen)
             .put("text", value.text)
             .put("selection", JSONObject().put("base", value.selection.base).put("extent", value.selection.extent))
             .put("composing", value.composing?.let { JSONObject().put("start", it.start).put("end", it.end) } ?: JSONObject.NULL)
@@ -811,7 +844,7 @@ class TenunSurfaceView @JvmOverloads constructor(
         // captured-token check.
         if (!isCurrentTextInput(owner, token) && !isPendingSubmitDeliverable(owner, token)) return false
         val input = textInputSession.current ?: return false
-        return dispatchTextEvent(owner, action, textInputEventJson(input.eventIdentity()))
+        return dispatchTextEvent(owner, action, textInputEventJson(input.eventIdentity(sceneHolder.current?.sceneGen)))
     }
 
     private fun dispatchTextEvent(owner: TenunEngine, action: String, payload: String, editResponse: TextEditResponse? = null): Boolean {
@@ -820,7 +853,7 @@ class TenunSurfaceView @JvmOverloads constructor(
             if (engine !== owner || owner.isDisposed) return false
             // A rejection is still followed by an authoritative resync; the
             // connection must not retain its unaccepted local edit.
-            val acceptedScene = syncFromScene(owner.getLatestScene(), editResponse?.copy(accepted = result != null))
+            val acceptedScene = syncFromScene(owner.getLatestScene(), owner, editResponse?.copy(accepted = result != null))
             redraw()
             result != null && acceptedScene
         } catch (e: Exception) {
@@ -832,18 +865,19 @@ class TenunSurfaceView @JvmOverloads constructor(
 
     private fun endDisplayTextInput(notifyRuntime: Boolean) {
         val input = textInputSession.current
-        val owner = engine
+        val owner = displaySceneEngine()
+        val sceneGen = sceneHolder.current?.sceneGen
         val hadInput = input != null || textInputConnection != null
         textInputSession.invalidate()
         textInputConnection?.invalidate()
         textInputConnection = null
         if (hadInput) inputMethodManager()?.hideSoftInputFromWindow(windowToken, 0)
-        if (notifyRuntime && input != null && owner != null && !owner.isDisposed) {
+        if (notifyRuntime && input != null && owner != null) {
             try {
-                owner.dispatchActionResult("TEXT_BLUR", textInputEventJson(input.eventIdentity()))
-                // Keep the authoritative paint scene, while this lifecycle
-                // transition remains in charge of whether editing is active.
-                sceneHolder.apply(owner.getLatestScene())
+                owner.dispatchActionResult("TEXT_BLUR", textInputEventJson(input.eventIdentity(sceneGen)))
+                // Use the normal acceptance path, but do not re-open the
+                // platform editor while processing a lifecycle blur.
+                syncFromScene(owner.getLatestScene(), owner, adoptTextInput = false)
                 redraw()
             } catch (e: Exception) {
                 Log.w(TAG, "text-input detach failed: ${e.message}")
@@ -1119,9 +1153,11 @@ class TenunSurfaceView @JvmOverloads constructor(
     }
 
     private fun onDisplayListTouch(event: MotionEvent): Boolean {
-        sceneHolder.current ?: return false
+        val owner = displaySceneEngine() ?: return false
+        if (event.action != MotionEvent.ACTION_DOWN && touchOwner !== owner) return false
         when (event.action) {
             MotionEvent.ACTION_DOWN -> {
+                touchOwner = owner
                 touchDownX = event.x
                 touchDownY = event.y
                 touchLastY = event.y
@@ -1150,6 +1186,7 @@ class TenunSurfaceView @JvmOverloads constructor(
                 }
             }
             MotionEvent.ACTION_UP -> {
+                touchOwner = null
                 cancelLongPressTimer()
                 if (!isScrolling && !longPressFired) {
                     dispatchRegionHit(event.x, event.y, action = "tap")
@@ -1157,6 +1194,7 @@ class TenunSurfaceView @JvmOverloads constructor(
                 longPressFired = false
             }
             MotionEvent.ACTION_CANCEL -> {
+                touchOwner = null
                 cancelLongPressTimer()
                 longPressFired = false
             }
@@ -1219,8 +1257,8 @@ class TenunSurfaceView @JvmOverloads constructor(
             contentX >= tap.x && contentX <= tap.x + tap.w &&
                 contentY >= tap.y && contentY <= tap.y + tap.h
         }
-        if (hit == null || engine == null) return false
-        dispatchSceneAction(hit.action, taggedPayload(hit.payloadJson, dl.sceneGen))
+        if (hit == null || displaySceneEngine() == null) return false
+        dispatchSceneAction(hit.action, hit.payloadJson)
         // Matching a region consumes the gesture even if its handler throws.
         // In particular, a failed long-press must not become a tap on release.
         return true
@@ -1247,14 +1285,15 @@ class TenunSurfaceView @JvmOverloads constructor(
      * semantic ACTION_CLICK dispatches the identical "tap"/"long-press"
      * a finger does (ADR-0025 rule 3).
      */
-    private fun dispatchSceneAction(action: String, payloadJson: String): Boolean {
-        val eng = engine ?: return false
+    private fun dispatchSceneAction(action: String, payloadJson: String?): Boolean {
+        val eng = displaySceneEngine() ?: return false
+        val payload = taggedPayload(payloadJson, sceneHolder.current?.sceneGen)
         // A failed handler keeps the last committed scene and cannot satisfy
         // the OTA trial's dispatch criterion, regardless of input source.
-        if (eng.dispatchActionResult(action, payloadJson) == null) return false
+        if (eng.dispatchActionResult(action, payload) == null || engine !== eng) return false
         // The committed scene arrives via tenun_commit;
         // the dispatch return value is engine state.
-        syncFromScene(eng.getLatestScene())
+        syncFromEngine(eng)
         redraw()
         if (!dispatchedOnce) {
             dispatchedOnce = true
@@ -1293,7 +1332,7 @@ class TenunSurfaceView @JvmOverloads constructor(
         override fun dispatchSemanticAction(action: String, tapId: Int): Boolean {
             // TalkBack activation ≡ touch activation: same verb, same
             // payload, same dispatch path, same commit/sync.
-            return dispatchSceneAction(action, taggedPayload("{\"id\":$tapId}", sceneHolder.current?.sceneGen))
+            return dispatchSceneAction(action, "{\"id\":$tapId}")
         }
 
         override fun setSemanticText(node: SceneSemantics.Node, text: String): Boolean {
@@ -1307,10 +1346,9 @@ class TenunSurfaceView @JvmOverloads constructor(
             // inside dispatchSceneAction's syncFromScene).
             if (textInputSession.current?.id != node.id) {
                 val tapId = node.pressTapId ?: return false
-                if (!dispatchSceneAction("tap", taggedPayload("{\"id\":$tapId}", sceneHolder.current?.sceneGen))) return false
+                if (!dispatchSceneAction("tap", "{\"id\":$tapId}")) return false
             }
-            val owner = engine ?: return false
-            if (owner.isDisposed) return false
+            val owner = displaySceneEngine() ?: return false
             // The focus tap must have adopted THIS field's session.
             if (textInputSession.current?.id != node.id) return false
             val token = textInputSession.token() ?: return false

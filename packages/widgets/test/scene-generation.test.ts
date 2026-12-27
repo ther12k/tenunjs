@@ -10,7 +10,10 @@
 import { describe, expect, test } from "bun:test";
 import { defineScreen } from "@tenunjs/core";
 import { jsx, jsxs } from "@tenunjs/jsx-runtime";
-import { ApplicationRuntime, Button, Column, GestureDetector, installHostHandoff, Text } from "../src/index";
+import {
+  ApplicationRuntime, Button, Column, GestureDetector, installHostHandoff, Text, TextField,
+  type DisplayListScene, type TextInputOp,
+} from "../src/index";
 
 const theme = {
   colors: { surface: "#101014", surfaceRaised: "#1C1C24", text: "#F2F2F7", accent: "#7C4DFF" },
@@ -157,9 +160,148 @@ describe("P1-01 scene generation ownership", () => {
     ).toThrow();
   });
 
+  test("rejecting newer B leaves older A pending in both the handoff and runtime", () => {
+    const h = harness();
+    const initial = h.lastGen();
+    h.ack(initial, "accepted");
+    h.app.push("flip", "B");
+    const genA = h.lastGen();
+    const bytesA = h.handoff.lastScene();
+    h.app.push("flip", "C");
+    const genB = h.lastGen();
+    expect(JSON.parse(h.ack(genB, "rejected")).applied).toBe(true);
+    expect(JSON.parse(h.ack(genA, "accepted")).applied).toBe(true);
+    expect(h.app.acceptedSceneGen()).toBe(genA);
+    expect(h.handoff.lastAcceptedScene()).toBe(bytesA);
+    expect(JSON.parse(h.ack(genB, "accepted")).applied).toBe(false);
+    expect(JSON.parse(h.ack(initial, "accepted")).applied).toBe(false);
+    h.handoff.dispatch("TAP", JSON.stringify({ id: h.tapId(), sceneGen: genA }));
+    expect(h.state().b).toBe(1);
+    expect(h.state().c).toBe(0);
+  });
+
+  test("handoff does not advertise an acceptance the runtime didn't apply", () => {
+    const h = harness();
+    const genA = h.lastGen();
+    h.ack(genA, "accepted");
+    const bytesA = h.handoff.lastAcceptedScene();
+    h.app.push("flip", "B");
+    const genB = h.lastGen();
+    h.app.setViewport({ width: 300, height: 500 }); // retires the old layout's pending table
+    expect(JSON.parse(h.ack(genB, "accepted")).applied).toBe(false);
+    expect(h.app.acceptedSceneGen()).toBeUndefined();
+    expect(h.handoff.lastAcceptedScene()).toBe(bytesA);
+  });
+
   test("legacy dispatch without sceneGen keeps working (old host compat)", () => {
     const h = harness();
     h.handoff.dispatch("TAP", JSON.stringify({ id: h.tapId() }));
     expect(h.state().a).toBe(1);
+  });
+});
+
+function editorFixture(headless = false) {
+  const state = { mode: "A", value: "initial", readOnly: false };
+  const edits: string[] = [];
+  const submits: string[] = [];
+  const main = defineScreen({
+    name: "Main", initialState: () => state, actions: {},
+    view: () => {
+      const { mode, value, readOnly } = state;
+      return jsx(TextField, {
+        id: "title", value, readOnly,
+        onChanged: (text: string) => { edits.push(mode); state.value = text; },
+        onSubmitted: () => submits.push(mode),
+      });
+    },
+  });
+  const app = new ApplicationRuntime({ screens: { main }, initial: "main", theme });
+  const handoff = installHostHandoff({ app, ...(headless ? {} : { commit: () => undefined }) });
+  const scene = (): DisplayListScene => JSON.parse(handoff.lastScene()!);
+  const field = (s: DisplayListScene) => s.ops.find((op): op is TextInputOp => op.op === "text-input")!;
+  const send = (action: string, payload: unknown) => JSON.parse(handoff.dispatch(action, JSON.stringify(payload)));
+  const ack = (s: DisplayListScene, status = "accepted") => send("__TENUN_SCENE_RESULT", { sceneGen: s.sceneGen, status });
+  const focus = () => {
+    const s = scene();
+    if (!headless) ack(s);
+    send("TAP", { ...s.taps[0]!.payload, sceneGen: s.sceneGen });
+    const focused = scene();
+    if (!headless) ack(focused);
+    return focused;
+  };
+  const identity = (s: DisplayListScene) => ({ sceneGen: s.sceneGen, id: field(s).id,
+    sessionId: field(s).sessionId, baseRevision: field(s).revision });
+  const edit = (s: DisplayListScene, text: string) => send("TEXT_EDIT", {
+    ...identity(s), text, selection: { base: text.length, extent: text.length }, composing: null,
+  });
+  return { app, handoff, state, edits, submits, scene, send, ack, field, focus, identity, edit };
+}
+
+describe("accepted text scene ownership", () => {
+  test("same field identity in rejected B cannot receive edits or replace A's submit callback", () => {
+    const f = editorFixture();
+    const a = f.focus();
+    f.state.mode = "B";
+    f.app.setLocale("id-ID");
+    const b = f.scene();
+    expect(f.field(b)).toEqual(f.field(a)); // equal session/revision cannot substitute for scene ownership
+    f.ack(b, "rejected");
+    expect(() => f.edit(b, "candidate edit")).toThrow("STALE_TEXT_SESSION");
+    expect(() => f.send("TEXT_SUBMIT", f.identity(b))).toThrow("STALE_TEXT_SESSION");
+    expect(f.edits).toEqual([]);
+    expect(f.submits).toEqual([]);
+    f.edit(a, "accepted edit");
+    expect(f.edits).toEqual(["A"]);
+    f.ack(f.scene(), "rejected");
+    expect(() => f.edit(a, "duplicate old revision")).toThrow("STALE_TEXT_REVISION");
+    f.ack(f.scene()); // accept the edit's recovered value and revision
+    const c = f.scene();
+    f.state.mode = "D";
+    f.app.setLocale("en-US");
+    f.ack(f.scene(), "rejected");
+    f.send("TEXT_SUBMIT", f.identity(c));
+    expect(f.submits).toEqual(["B"]); // C captured mode B, not the later, rejected D
+  });
+
+  test("a rejected readOnly candidate does not end the retained editable session", () => {
+    const f = editorFixture();
+    const a = f.focus();
+    f.state.readOnly = true;
+    f.app.setLocale("id-ID");
+    const b = f.scene();
+    expect(f.field(b).focused).toBe(false);
+    f.ack(b, "rejected");
+    f.edit(a, "still editable");
+    expect(f.edits).toEqual(["A"]);
+    expect(f.state.value).toBe("still editable");
+  });
+
+  test("a late acknowledgment cannot roll back an intervening text edit", () => {
+    const f = editorFixture();
+    const a = f.focus();
+    f.app.setLocale("id-ID");
+    const b = f.scene();
+    f.edit(a, "new text");
+    const c = f.scene();
+    expect(f.ack(b).applied).toBe(false);
+    expect(f.app.acceptedSceneGen()).toBe(a.sceneGen);
+    expect(f.ack(c).applied).toBe(true);
+    f.send("TEXT_SUBMIT", f.identity(c));
+    expect(f.submits).toEqual(["A"]);
+  });
+
+  test("headless stale-edit recovery promotes the new bytes and their bindings together", () => {
+    const f = editorFixture(true);
+    const a = f.focus();
+    f.state.value = "server overwrite";
+    // Force a typed stale revision while rendering authority that differs from A.
+    expect(() => f.send("TEXT_BLUR", { ...f.identity(a), baseRevision: 99 })).toThrow("STALE_TEXT_REVISION");
+    const recovered = f.scene();
+    expect(recovered.sceneGen).toBeGreaterThan(a.sceneGen!);
+    expect(f.field(recovered).text).toBe("server overwrite");
+    expect(f.handoff.lastAcceptedScene()).toBe(f.handoff.lastScene());
+    expect(f.app.acceptedSceneGen()).toBe(recovered.sceneGen);
+    f.edit(recovered, "valid after recovery");
+    expect(f.state.value).toBe("valid after recovery");
   });
 });

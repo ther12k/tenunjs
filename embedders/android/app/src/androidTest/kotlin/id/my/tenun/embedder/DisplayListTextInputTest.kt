@@ -1,5 +1,7 @@
 package id.my.tenun.embedder
 
+import android.os.SystemClock
+import android.view.MotionEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
@@ -208,6 +210,118 @@ class DisplayListTextInputTest {
             }
         }
     }
+
+    private fun touch(view: TenunSurfaceView, action: Int) {
+        val now = SystemClock.uptimeMillis()
+        val event = MotionEvent.obtain(now, now, action, 20f, 30f, 0)
+        try {
+            view.onTouchEvent(event)
+        } finally {
+            event.recycle()
+        }
+    }
+
+    @Test
+    fun retainedSceneDoesNotSendInputToReplacementEngineEvenWhenGenerationMatches() {
+        instrumentation.runOnMainSync {
+            val first = TenunEngine(generationBundle(initialVersion = 1))
+            val second = TenunEngine(generationBundle(initialVersion = 999))
+            val view = TenunSurfaceView(instrumentation.targetContext)
+            try {
+                view.engine = first
+                assertEquals(1L, view.committedSceneForTest().first!!.sceneGen!!)
+                val oldConnection = connection(view)
+                touch(view, MotionEvent.ACTION_DOWN)
+                view.engine = second
+                assertEquals(1L, view.committedSceneForTest().first!!.sceneGen!!)
+                touch(view, MotionEvent.ACTION_UP)
+                touch(view, MotionEvent.ACTION_DOWN)
+                touch(view, MotionEvent.ACTION_UP)
+                assertFalse(oldConnection.commitText("wrong engine", 1))
+                view.onWindowFocusChanged(true)
+                assertNull(view.onCreateInputConnection(EditorInfo()))
+                assertEquals(0, generationStats(first).getInt("taps"))
+                assertEquals(0, generationStats(second).getInt("taps"))
+                assertEquals(1, generationStats(second).getInt("rejections"))
+
+                command(view, "TEST_RECOVER")
+                assertEquals(2L, view.committedSceneForTest().first!!.sceneGen!!)
+                touch(view, MotionEvent.ACTION_DOWN)
+                touch(view, MotionEvent.ACTION_UP)
+                assertEquals(1, generationStats(second).getInt("taps"))
+            } finally {
+                view.engine = null
+                first.destroy()
+                second.destroy()
+            }
+        }
+    }
+
+    @Test
+    fun windowBlurAcknowledgesItsSceneBeforeNextTapWithoutReopeningEditor() {
+        instrumentation.runOnMainSync {
+            val engine = TenunEngine(generationBundle(initialVersion = 1))
+            val view = TenunSurfaceView(instrumentation.targetContext)
+            try {
+                view.engine = engine
+                val oldConnection = connection(view)
+                view.onWindowFocusChanged(false)
+                assertFalse(oldConnection.commitText("stale", 1))
+                assertNull(view.onCreateInputConnection(EditorInfo()))
+                assertEquals(2L, view.committedSceneForTest().first!!.sceneGen!!)
+                assertFalse(descriptor(view).focused)
+                assertEquals(2, generationStats(engine).getInt("accepted"))
+                assertEquals(1, generationStats(engine).getInt("blurs"))
+                view.onWindowFocusChanged(true)
+                touch(view, MotionEvent.ACTION_DOWN)
+                touch(view, MotionEvent.ACTION_UP)
+                assertEquals(1, generationStats(engine).getInt("taps"))
+            } finally {
+                view.engine = null
+                engine.destroy()
+            }
+        }
+    }
+
+    private fun generationStats(engine: TenunEngine): JSONObject =
+        JSONObject(engine.dispatchActionResult("TEST_STATS", "{}")!!)
+
+    private fun generationBundle(initialVersion: Int): ByteArray = """
+        (function () {
+          var generation=1, accepted=0, rejections=0, taps=0, blurs=0, focused=true;
+          function commit(version) {
+            tenun_commit(JSON.stringify({tenun:'display-list',version:version,sceneGen:generation,
+              designWidth:320,contentHeight:480,background:'#101014',
+              ops:[{op:'text-input',id:'title',x:10,y:20,w:280,h:64,text:'A',
+                selection:{base:1,extent:1},composing:null,focused:focused,sessionId:focused?1:0,
+                revision:0,keyboardType:'text',returnAction:'done',readOnly:false,label:'Title'}],
+              taps:[{x:10,y:20,w:280,h:64,action:'tap',payload:{id:0}}]}));
+          }
+          globalThis.__tenun_dispatch_action=function(action,payloadJson) {
+            var p=JSON.parse(payloadJson || '{}');
+            if (action==='__TENUN_SCENE_RESULT') {
+              var applied=p.sceneGen===generation && p.sceneGen!==accepted;
+              if (applied && p.status==='accepted') accepted=p.sceneGen;
+              if (applied && p.status==='rejected') rejections++;
+              return JSON.stringify({applied:applied});
+            }
+            if (action==='TEST_STATS') return JSON.stringify({accepted:accepted,taps:taps,blurs:blurs,rejections:rejections});
+            if (action==='tap') {
+              // Count every invocation to expose cross-engine dispatch even if rejected.
+              taps++;
+              if (p.id!==0 || p.sceneGen!==accepted) throw new Error('wrong tap owner');
+            } else if (action==='TEXT_BLUR') {
+              if (!focused || p.sceneGen!==accepted || p.id!=='title' || p.sessionId!==1 || p.baseRevision!==0)
+                throw new Error('wrong blur owner');
+              blurs++; focused=false; generation++; commit(1);
+            } else if (action==='TEST_RECOVER') {
+              generation++; commit(1);
+            } else throw new Error('unknown action');
+            return '{}';
+          };
+          commit($initialVersion);
+        })();
+    """.trimIndent().toByteArray(Charsets.UTF_8)
 
     @Test
     fun focusedInputInsideAScrollRegionGetsAWorkingEditorSession() {
