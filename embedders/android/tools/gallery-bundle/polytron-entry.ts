@@ -157,6 +157,8 @@ const appWithNavBar = {
   exportState: () => app.exportState(),
   onStateInvalidation: (listener: () => void) => app.onStateInvalidation(listener),
   dispatch: (action: string, payload?: unknown) => app.dispatch(action, payload),
+  acceptScene: (sceneGen: number) => app.acceptScene(sceneGen),
+  rejectScene: (sceneGen: number, diagnostic?: string) => app.rejectScene(sceneGen, diagnostic),
   render: () => chromeApp.render(),
 };
 

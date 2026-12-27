@@ -272,6 +272,61 @@ class TenunSurfaceViewTest {
     }
 
     @Test
+    fun testSceneGenerationSurvivesRejectedCandidate() {
+        // P1-01: the retained scene keeps ITS generation after a rejected
+        // candidate, so gesture tagging names the accepted bindings.
+        val holder = SceneHolder()
+        val sceneA = """
+        {
+          "tenun": "display-list", "version": 1, "sceneGen": 41,
+          "designWidth": 720, "contentHeight": 900, "background": "#101014",
+          "ops": [ { "op": "text", "x": 40, "y": 60, "text": "Scene A", "size": 30, "weight": 700, "color": "#F2F2F7" } ],
+          "taps": [ { "x": 0, "y": 0, "w": 720, "h": 96, "action": "tap", "payload": { "id": 0 } } ]
+        }
+        """.trimIndent()
+        assertEquals(SceneHolder.Outcome.APPLIED, holder.apply(sceneA))
+        assertEquals(41L, holder.current!!.sceneGen)
+
+        val candidateB = """
+        {
+          "tenun": "display-list", "version": 1, "sceneGen": 42,
+          "designWidth": 720, "contentHeight": 900, "background": "#101014",
+          "ops": [ { "op": "hologram", "x": 1 } ],
+          "taps": [ { "x": 0, "y": 0, "w": 720, "h": 96, "action": "tap", "payload": { "id": 0 } } ]
+        }
+        """.trimIndent()
+        assertEquals(SceneHolder.Outcome.REJECTED, holder.apply(candidateB))
+        assertEquals(41L, holder.current!!.sceneGen)
+        assertEquals(42L, DisplayListScene.declaredSceneGen(candidateB))
+    }
+
+    @Test
+    fun testMalformedSceneGenerationRejectsWholeScene() {
+        val holder = SceneHolder()
+        for (bad in listOf("\"41\"", "0", "-1", "1.5")) {
+            val scene = """
+            {
+              "tenun": "display-list", "version": 1, "sceneGen": $bad,
+              "designWidth": 720, "contentHeight": 900, "background": "#101014",
+              "ops": [], "taps": []
+            }
+            """.trimIndent()
+            assertEquals(SceneHolder.Outcome.REJECTED, holder.apply(scene))
+            assertNull(holder.current)
+        }
+        // Absent generation stays a valid legacy scene.
+        val legacy = """
+        {
+          "tenun": "display-list", "version": 1,
+          "designWidth": 720, "contentHeight": 900, "background": "#101014",
+          "ops": [], "taps": []
+        }
+        """.trimIndent()
+        assertEquals(SceneHolder.Outcome.APPLIED, holder.apply(legacy))
+        assertNull(holder.current!!.sceneGen)
+    }
+
+    @Test
     fun testLegacyTreeStillRoutesToTheNotesPath() {
         // NOT_A_DISPLAY_LIST must stay distinguishable from REJECTED so the
         // legacy notes application keeps its authoritative path.

@@ -55,8 +55,17 @@ import { TextInputError } from "./text-input";
 /** Anything the handoff can drive: ApplicationRuntime, or a wrapper that
  *  composes one with application chrome and still honors the contract. */
 export interface HandoffApplication {
-  render(): { scene: DisplayListScene };
+  render(): { scene: DisplayListScene; sceneGen?: number };
   dispatch(action: string, payload?: unknown): void;
+  /**
+   * P1-01 optional generation ownership: when present, the handoff
+   * stamps each committed scene with its candidate generation and
+   * forwards the host's "__TENUN_SCENE_RESULT" acknowledgment here.
+   * Wrappers delegate to their runtime; omitting keeps legacy
+   * unversioned dispatch (no generation claim).
+   */
+  acceptScene?(sceneGen: number): unknown;
+  rejectScene?(sceneGen: number, diagnostic?: string): unknown;
   exportState(): unknown;
   stateSchema(): number;
   route(): string;
@@ -117,8 +126,14 @@ export interface HandoffApplication {
 export interface HostHandoff {
   /** Host→app dispatch; returns a small JSON string (route/snapshot). */
   dispatch(action: string, payloadJson: string): string;
-  /** Last committed scene JSON when no native commit sink was supplied. */
+  /** Last committed (proposed) scene JSON. */
   lastScene(): string | null;
+  /**
+   * P1-01: last scene JSON the host acknowledged ACCEPTED — distinct
+   * from the last proposal, which may have been rejected. Null until
+   * the first acceptance (headless installs auto-accept on commit).
+   */
+  lastAcceptedScene(): string | null;
   /** Unregisters the invalidation listener; safe to call repeatedly. */
   dispose(): void;
 }
@@ -140,6 +155,11 @@ function withoutTransition(sceneJson: string): string {
 export function installHostHandoff(options: HostHandoffOptions): HostHandoff {
   const { app } = options;
   let last: string | null = null;
+  // P1-01: proposed != accepted. `proposedByGen` lets an acceptance ack
+  // promote exactly the bytes that generation carried; rejected bytes
+  // never become the stale-recovery authority.
+  let lastAccepted: string | null = null;
+  const proposedByGen = new Map<number, string>();
   // TNP-006 coalescing state. inDispatch counts host dispatches in flight
   // (depth-safe though dispatch does not recurse today); stalePending marks
   // invalidations seen inside one that the dispatch-end flush still owes.
@@ -147,14 +167,30 @@ export function installHostHandoff(options: HostHandoffOptions): HostHandoff {
   let stalePending = false;
 
   const commit = (): void => {
-    const json = JSON.stringify(app.render().scene);
-    // Track the last committed scene even with a native sink: the stale
-    // recovery path republishes it verbatim (see dispatchInBurst).
+    const rendered = app.render();
+    // P1-01: stamp the candidate generation onto the wire scene so the
+    // host can acknowledge exactly this proposal and tag gestures with
+    // the accepted generation.
+    if (typeof rendered.sceneGen === "number") {
+      rendered.scene.sceneGen = rendered.sceneGen;
+    }
+    const json = JSON.stringify(rendered.scene);
     last = json;
+    if (typeof rendered.sceneGen === "number") {
+      proposedByGen.set(rendered.sceneGen, json);
+      while (proposedByGen.size > 8) {
+        proposedByGen.delete(proposedByGen.keys().next().value as number);
+      }
+    }
     // Fresh bytes cover any earlier invalidation (the flush policy below).
     stalePending = false;
     if (typeof options.commit === "function") {
       options.commit(json);
+    } else if (typeof rendered.sceneGen === "number") {
+      // Headless: no host will ack — the in-process consumer takes the
+      // scene synchronously, so commit IS acceptance here.
+      app.acceptScene?.(rendered.sceneGen);
+      lastAccepted = json;
     }
   };
 
@@ -196,6 +232,35 @@ export function installHostHandoff(options: HostHandoffOptions): HostHandoff {
     }
     if (normalized === "__TENUN_STATE_SCHEMA") {
       return JSON.stringify({ stateSchema: app.stateSchema() });
+    }
+    if (normalized === "__TENUN_SCENE_RESULT") {
+      // P1-01 internal acceptance acknowledgment from the host. Never
+      // commits a scene in response (that would recurse the ack loop);
+      // malformed payloads fail closed instead of guessing a generation.
+      const result = payload as { sceneGen?: unknown; status?: unknown; diagnostic?: unknown };
+      if (
+        typeof result.sceneGen !== "number" ||
+        !Number.isInteger(result.sceneGen) ||
+        (result.status !== "accepted" && result.status !== "rejected")
+      ) {
+        throw new Error(
+          `__TENUN_SCENE_RESULT requires {sceneGen: integer, status: "accepted"|"rejected"}, got ${JSON.stringify(payload ?? null)}`,
+        );
+      }
+      if (result.status === "accepted") {
+        app.acceptScene?.(result.sceneGen);
+        const proposed = proposedByGen.get(result.sceneGen);
+        if (proposed !== undefined) lastAccepted = proposed;
+      } else {
+        app.rejectScene?.(
+          result.sceneGen,
+          typeof result.diagnostic === "string" ? result.diagnostic : undefined,
+        );
+      }
+      for (const gen of [...proposedByGen.keys()]) {
+        if (gen <= result.sceneGen) proposedByGen.delete(gen);
+      }
+      return JSON.stringify({ route: app.route(), sceneGen: result.sceneGen, status: result.status });
     }
     if (normalized === "VIEWPORT") {
       // Host viewport negotiation (TN-158): a bundle that adopts host
@@ -281,8 +346,28 @@ export function installHostHandoff(options: HostHandoffOptions): HostHandoff {
       // rejected-dispatch-preserves-the-scene invariant.
       if (textInput && error instanceof TextInputError &&
           (error.code === "STALE_TEXT_SESSION" || error.code === "STALE_TEXT_REVISION" || error.code === "INVALID_TEXT_CONTENT")) {
-        const fresh = JSON.stringify(app.render().scene);
-        const emit = last !== null && withoutTransition(fresh) === withoutTransition(last) ? last : fresh;
+        const rendered = app.render();
+        if (typeof rendered.sceneGen === "number") {
+          rendered.scene.sceneGen = rendered.sceneGen;
+        }
+        const fresh = JSON.stringify(rendered.scene);
+        // P1-01: republish authority is the last ACCEPTED scene, never a
+        // rejected proposal; fall back to the last proposal only before
+        // any acceptance exists (legacy/headless shape). Content compare
+        // ignores the generation stamp, which differs per render.
+        const authority = lastAccepted ?? last;
+        const stripGen = (json: string): string => {
+          const parsed = JSON.parse(json) as { sceneGen?: unknown };
+          delete parsed.sceneGen;
+          return JSON.stringify(parsed);
+        };
+        const emit =
+          authority !== null && stripGen(withoutTransition(fresh)) === stripGen(withoutTransition(authority))
+            ? authority
+            : fresh;
+        if (emit === fresh && typeof rendered.sceneGen === "number") {
+          proposedByGen.set(rendered.sceneGen, fresh);
+        }
         last = emit;
         // The republished authority covers pending invalidations too.
         stalePending = false;
@@ -318,6 +403,7 @@ export function installHostHandoff(options: HostHandoffOptions): HostHandoff {
   return {
     dispatch,
     lastScene: () => last,
+    lastAcceptedScene: () => lastAccepted,
     dispose() {
       unsubscribe?.();
     },

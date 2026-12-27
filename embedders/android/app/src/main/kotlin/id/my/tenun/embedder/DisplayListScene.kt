@@ -79,7 +79,12 @@ data class DisplayListScene(
     /** TN-169: optional host-evaluated route transition; null on ordinary commits. */
     val transition: SceneTransition? = null,
     /** TN-179: optional semantics projection; null on pre-TN-179 scenes. */
-    val semantics: SceneSemantics? = null
+    val semantics: SceneSemantics? = null,
+    /**
+     * P1-01: candidate generation stamped by the JS handoff; null on
+     * legacy scenes (unversioned dispatch, no acceptance ack).
+     */
+    val sceneGen: Long? = null
 ) {
     /** Absolute scene-space clipping, currently emitted for editor text only. */
     data class Clip(val x: Float, val y: Float, val w: Float, val h: Float)
@@ -372,7 +377,8 @@ data class DisplayListScene(
                     ops = ops,
                     taps = taps,
                     transition = parseTransition(root.optJSONObject("transition")),
-                    semantics = parseSemantics(root.optJSONObject("semantics"))
+                    semantics = parseSemantics(root.optJSONObject("semantics")),
+                    sceneGen = parseSceneGen(root)
                 )
             } catch (e: SceneContractException) {
                 // Contract violations must surface to the host, not fall
@@ -388,6 +394,29 @@ data class DisplayListScene(
                 }
                 null
             }
+        }
+
+        /**
+         * P1-01: the optional candidate generation. Absent → null (legacy
+         * scene); present-but-malformed → contract violation, so a scene
+         * can never claim an identity the host cannot acknowledge.
+         */
+        private fun parseSceneGen(root: JSONObject): Long? {
+            if (!root.has("sceneGen") || root.isNull("sceneGen")) return null
+            val value = root.opt("sceneGen") as? Number
+                ?: throw SceneContractException("scene.sceneGen must be a positive integer")
+            val gen = value.toLong()
+            if (gen <= 0 || value.toDouble() != gen.toDouble()) {
+                throw SceneContractException("scene.sceneGen must be a positive integer")
+            }
+            return gen
+        }
+
+        /** Candidate generation declared by raw scene JSON, if parseable. */
+        fun declaredSceneGen(sceneJson: String): Long? = try {
+            parseSceneGen(JSONObject(sceneJson))
+        } catch (e: Exception) {
+            null
         }
 
         /**

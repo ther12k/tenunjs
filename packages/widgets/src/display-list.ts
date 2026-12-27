@@ -454,6 +454,17 @@ export interface DisplayListScene {
    * snapshots.
    */
   transition?: SceneTransition;
+  /**
+   * P1-01: monotonic candidate generation stamped by the host handoff at
+   * commit time (rendering alone does not publish). Hosts that know it
+   * acknowledge acceptance/rejection per generation and tag gesture
+   * dispatch with the ACCEPTED scene's generation, so a rejected
+   * candidate can never dispatch its callbacks against the retained
+   * scene. Optional and ignored by hosts that predate it (unknown
+   * top-level field precedent); absent means legacy unversioned dispatch.
+   * Never part of state snapshots.
+   */
+  sceneGen?: number;
 }
 
 /** A requested route transition, normalized before it reaches a scene. */

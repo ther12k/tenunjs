@@ -622,6 +622,22 @@ class TenunSurfaceView @JvmOverloads constructor(
         syncFromScene(sceneJson, editResponse = null)
     }
 
+    /**
+     * P1-01: report the internal acceptance outcome for one candidate
+     * generation back to JS, synchronously, before any gesture can be
+     * dispatched against the retained scene. The handoff verb never
+     * commits in response, so this cannot recurse the commit loop.
+     * Legacy scenes (no sceneGen) get no ack — unversioned dispatch.
+     */
+    private fun acknowledgeSceneResult(sceneGen: Long?, accepted: Boolean, diagnostic: String? = null) {
+        if (sceneGen == null) return
+        val payload = JSONObject()
+            .put("sceneGen", sceneGen)
+            .put("status", if (accepted) "accepted" else "rejected")
+        if (diagnostic != null) payload.put("diagnostic", diagnostic)
+        engine?.takeUnless { it.isDisposed }?.dispatchActionResult("__TENUN_SCENE_RESULT", payload.toString())
+    }
+
     private fun syncFromScene(sceneJson: String, editResponse: TextEditResponse?): Boolean {
         // Display-list scenes (gallery device bundle) take priority; the
         // legacy notes path stays authoritative for "root"-tree scenes.
@@ -632,6 +648,7 @@ class TenunSurfaceView @JvmOverloads constructor(
         when (sceneHolder.apply(sceneJson)) {
             SceneHolder.Outcome.APPLIED -> {
                 val applied = sceneHolder.current!!
+                acknowledgeSceneResult(applied.sceneGen, accepted = true)
                 // TN-183: the scroll extent follows the commit, not the
                 // first draw — a laid-out-but-not-yet-drawn view clamps
                 // touch scrolls and transition snapshots against the new
@@ -649,6 +666,11 @@ class TenunSurfaceView @JvmOverloads constructor(
                 return true
             }
             SceneHolder.Outcome.REJECTED -> {
+                acknowledgeSceneResult(
+                    DisplayListScene.declaredSceneGen(sceneJson),
+                    accepted = false,
+                    diagnostic = sceneHolder.lastRejection
+                )
                 Log.e(
                     TAG,
                     "scene rejected (${sceneHolder.lastRejection}); " +
@@ -660,6 +682,13 @@ class TenunSurfaceView @JvmOverloads constructor(
                 return false
             }
             SceneHolder.Outcome.NOT_A_DISPLAY_LIST -> {
+                // A generation-stamped scene that is not a display list is
+                // a rejected candidate, never a legacy acceptance.
+                acknowledgeSceneResult(
+                    DisplayListScene.declaredSceneGen(sceneJson),
+                    accepted = false,
+                    diagnostic = "not a display-list scene"
+                )
                 endDisplayTextInput(notifyRuntime = false)
                 sceneHolder.clear()
                 onSemanticsCommitted(null)
@@ -1191,10 +1220,26 @@ class TenunSurfaceView @JvmOverloads constructor(
                 contentY >= tap.y && contentY <= tap.y + tap.h
         }
         if (hit == null || engine == null) return false
-        dispatchSceneAction(hit.action, hit.payloadJson ?: "{}")
+        dispatchSceneAction(hit.action, taggedPayload(hit.payloadJson, dl.sceneGen))
         // Matching a region consumes the gesture even if its handler throws.
         // In particular, a failed long-press must not become a tap on release.
         return true
+    }
+
+    /**
+     * P1-01: tag a gesture payload with the ACCEPTED scene's generation
+     * (the scene actually on screen), so JS routes it through exactly
+     * that generation's bindings — never a rejected candidate's. Legacy
+     * scenes carry no generation and dispatch untagged.
+     */
+    private fun taggedPayload(payloadJson: String?, sceneGen: Long?): String {
+        if (sceneGen == null) return payloadJson ?: "{}"
+        val payload = try {
+            JSONObject(payloadJson ?: "{}")
+        } catch (e: Exception) {
+            JSONObject()
+        }
+        return payload.put("sceneGen", sceneGen).toString()
     }
 
     /**
@@ -1248,7 +1293,7 @@ class TenunSurfaceView @JvmOverloads constructor(
         override fun dispatchSemanticAction(action: String, tapId: Int): Boolean {
             // TalkBack activation ≡ touch activation: same verb, same
             // payload, same dispatch path, same commit/sync.
-            return dispatchSceneAction(action, """{"id":$tapId}""")
+            return dispatchSceneAction(action, taggedPayload("{\"id\":$tapId}", sceneHolder.current?.sceneGen))
         }
 
         override fun setSemanticText(node: SceneSemantics.Node, text: String): Boolean {
@@ -1262,7 +1307,7 @@ class TenunSurfaceView @JvmOverloads constructor(
             // inside dispatchSceneAction's syncFromScene).
             if (textInputSession.current?.id != node.id) {
                 val tapId = node.pressTapId ?: return false
-                if (!dispatchSceneAction("tap", """{"id":$tapId}""")) return false
+                if (!dispatchSceneAction("tap", taggedPayload("{\"id\":$tapId}", sceneHolder.current?.sceneGen))) return false
             }
             val owner = engine ?: return false
             if (owner.isDisposed) return false

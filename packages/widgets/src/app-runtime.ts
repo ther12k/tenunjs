@@ -88,8 +88,28 @@ export interface ApplicationSnapshot {
   readonly stateSchema: number;
 }
 
+/**
+ * P1-01 internal scene-acceptance result. The host reports one per
+ * committed candidate generation; this is an internal ownership signal,
+ * NOT a public receipt/CLI contract (that is a later slice).
+ */
+export interface SceneAcceptanceResult {
+  readonly sceneGen: number;
+  readonly status: "accepted" | "rejected";
+  /** Host diagnostic for a rejection (e.g. contract violation text). */
+  readonly diagnostic?: string;
+  /** False for duplicate/stale/unknown acknowledgments (ignored). */
+  readonly applied: boolean;
+}
+
 export interface ApplicationRender {
   readonly scene: DisplayListScene;
+  /**
+   * P1-01: candidate generation for this render. Rendering proposes;
+   * only host acceptance (acceptScene) publishes its input bindings as
+   * authoritative for generation-tagged dispatch.
+   */
+  readonly sceneGen: number;
   /** TN-173: present when any widget color prop carried a ColorRef — the
    *  same geometry and taps with slot identity intact (the committed
    *  `scene` is fully baked; hosts never see refs). */
@@ -285,6 +305,21 @@ export class ApplicationRuntime {
   private readonly stateChannels = new Map<string, unknown>();
   private current: string;
   private lastTapRuns: Array<() => void> = [];
+  /**
+   * P1-01 generation ownership. `acceptedBindings` is PINNED: rejected
+   * candidates never evict it, however many arrive. Pending candidates
+   * are bounded separately; an evicted/unknown generation fails closed.
+   * Legacy dispatch (no sceneGen in payload) keeps using lastTapRuns —
+   * the explicit old-host compatibility path, with no generation claim.
+   */
+  private nextSceneGen = 1;
+  private acceptedBindings:
+    | { sceneGen: number; route: string; tapRuns: Array<() => void> }
+    | undefined;
+  private readonly pendingBindings = new Map<
+    number,
+    { route: string; tapRuns: Array<() => void> }
+  >();
   private textFields = new Map<string, TextFieldBinding>();
   private activeTextInput: TextInputSessionState | undefined;
   private nextTextSessionId = 1;
@@ -361,6 +396,7 @@ export class ApplicationRuntime {
     // Coordinates from the previous layout cannot target the new surface.
     // A subscribed handoff rebuilds this table synchronously on invalidation.
     this.lastTapRuns = [];
+    this.clearSceneBindings();
     this.notifyStale();
   }
 
@@ -379,6 +415,7 @@ export class ApplicationRuntime {
     if (this.imeInset === inset) return;
     this.imeInset = inset;
     this.lastTapRuns = [];
+    this.clearSceneBindings();
     this.notifyStale();
   }
 
@@ -549,6 +586,7 @@ export class ApplicationRuntime {
     // scene's committed table must not dispatch against it. render()
     // repopulates the table for the new scene.
     this.lastTapRuns = [];
+    this.clearSceneBindings();
     this.textFields.clear();
     if (this.stateChannels.size > 0) {
       const session = this.sessions.get(name)!;
@@ -641,12 +679,77 @@ export class ApplicationRuntime {
       text: focused.text, selection: focused.selection, composing: focused.composing,
     } : undefined;
     this.lastTapRuns = tapRuns;
+    // P1-01: this render PROPOSES a candidate generation; it does not
+    // publish. The accepted bindings stay authoritative for
+    // generation-tagged dispatch until the host acknowledges this
+    // candidate. Pending retention is bounded (oldest evicted first);
+    // the accepted generation is pinned outside this map.
+    const sceneGen = this.nextSceneGen;
+    if (!Number.isSafeInteger(sceneGen)) {
+      throw new ApplicationRuntimeError("INVALID_VIEW", "scene generations are exhausted");
+    }
+    this.nextSceneGen++;
+    this.pendingBindings.set(sceneGen, { route: this.current, tapRuns });
+    while (this.pendingBindings.size > 8) {
+      const oldest = this.pendingBindings.keys().next().value as number;
+      this.pendingBindings.delete(oldest);
+    }
     // TN-169 burst semantics: every commit of the navigation burst carries
     // the stamp; the next dispatch entry clears it (see dispatch).
     if (this.pendingTransition !== null) {
       scene.transition = this.pendingTransition;
     }
-    return semanticScene !== undefined ? { scene, semanticScene, tapRuns } : { scene, tapRuns };
+    return semanticScene !== undefined
+      ? { scene, semanticScene, tapRuns, sceneGen }
+      : { scene, tapRuns, sceneGen };
+  }
+
+  /**
+   * P1-01: host accepted candidate `sceneGen` — publish its bindings as
+   * authoritative and retire every older pending candidate. Duplicate,
+   * stale (<= accepted), or unknown acknowledgments are ignored
+   * (`applied: false`) and can never revive retired bindings.
+   */
+  acceptScene(sceneGen: number): SceneAcceptanceResult {
+    this.assertLive();
+    const candidate = this.pendingBindings.get(sceneGen);
+    if (candidate === undefined || (this.acceptedBindings !== undefined && sceneGen <= this.acceptedBindings.sceneGen)) {
+      return { sceneGen, status: "accepted", applied: false };
+    }
+    this.acceptedBindings = { sceneGen, route: candidate.route, tapRuns: candidate.tapRuns };
+    for (const gen of [...this.pendingBindings.keys()]) {
+      if (gen <= sceneGen) this.pendingBindings.delete(gen);
+    }
+    return { sceneGen, status: "accepted", applied: true };
+  }
+
+  /**
+   * P1-01: host rejected candidate `sceneGen` — discard its bindings.
+   * The pinned accepted generation (the scene still on screen) remains
+   * authoritative, however many candidates are rejected in a row.
+   */
+  rejectScene(sceneGen: number, diagnostic?: string): SceneAcceptanceResult {
+    this.assertLive();
+    const applied = this.pendingBindings.delete(sceneGen);
+    return diagnostic === undefined
+      ? { sceneGen, status: "rejected", applied }
+      : { sceneGen, status: "rejected", diagnostic, applied };
+  }
+
+  /** The generation whose bindings generation-tagged dispatch may run. */
+  acceptedSceneGen(): number | undefined {
+    return this.acceptedBindings?.sceneGen;
+  }
+
+  /**
+   * Drop every generation binding (route activation, restore, viewport
+   * or inset change, dispose): coordinates/ownership from the previous
+   * scene must fail closed until a fresh candidate is accepted. Legacy
+   * lastTapRuns clearing stays with the existing call sites.
+   */
+  private clearSceneBindings(): void {
+    this.acceptedBindings = undefined;
+    this.pendingBindings.clear();
   }
 
   /**
@@ -729,13 +832,37 @@ export class ApplicationRuntime {
           : typeof (payload as { id?: unknown } | undefined)?.id === "number"
             ? ((payload as { id: number }).id as number)
             : NaN;
-      if (!Number.isInteger(id) || id < 0 || id >= this.lastTapRuns.length) {
+      const sceneGen = (payload as { sceneGen?: unknown } | undefined)?.sceneGen;
+      // P1-01: a generation-tagged gesture (host knows the protocol)
+      // routes ONLY through the pinned accepted bindings for exactly
+      // that generation. Rejected/stale/unknown generations, and an
+      // accepted scene whose route is no longer live (state navigated
+      // under it), fail closed — correct binding or no action, never a
+      // different scene's callback. Untagged payloads are the explicit
+      // legacy-host path and keep the latest-render table.
+      let tapRuns = this.lastTapRuns;
+      if (sceneGen !== undefined) {
+        const accepted = this.acceptedBindings;
+        if (
+          typeof sceneGen !== "number" ||
+          accepted === undefined ||
+          accepted.sceneGen !== sceneGen ||
+          accepted.route !== this.current
+        ) {
+          throw new ApplicationRuntimeError(
+            "TAP_TARGET_UNKNOWN",
+            `tap payload ${JSON.stringify(payload ?? null)} names scene generation ${String(sceneGen)}, which is not the accepted live generation (${accepted?.sceneGen ?? "none"})`
+          );
+        }
+        tapRuns = accepted.tapRuns;
+      }
+      if (!Number.isInteger(id) || id < 0 || id >= tapRuns.length) {
         throw new ApplicationRuntimeError(
           "TAP_TARGET_UNKNOWN",
-          `tap payload ${JSON.stringify(payload ?? null)} does not name a run in the current scene (${this.lastTapRuns.length} runs)`
+          `tap payload ${JSON.stringify(payload ?? null)} does not name a run in the current scene (${tapRuns.length} runs)`
         );
       }
-      this.lastTapRuns[id]!();
+      tapRuns[id]!();
       return;
     }
     throw new ApplicationRuntimeError("UNKNOWN_ACTION", `unknown dispatch verb "${action}"`);
@@ -932,6 +1059,7 @@ export class ApplicationRuntime {
     // The restored screen has not rendered yet: ids from the previously
     // committed scene must not dispatch against it.
     this.lastTapRuns = [];
+    this.clearSceneBindings();
     this.textFields.clear();
     this.endTextInput();
   }
@@ -966,6 +1094,7 @@ export class ApplicationRuntime {
     this.endTextInput();
     this.textFields.clear();
     this.lastTapRuns = [];
+    this.clearSceneBindings();
     this.abort.abort();
     this.disposedState = true;
   }
