@@ -150,6 +150,8 @@ class TenunSurfaceView @JvmOverloads constructor(
     defStyleAttr: Int = 0
 ) : SurfaceView(context, attrs, defStyleAttr), SurfaceHolder.Callback {
 
+    private var legacyInputGeneration = 0L
+
     var engine: TenunEngine? = null
         set(value) {
             // A platform connection belongs to one engine, even if the next
@@ -187,6 +189,7 @@ class TenunSurfaceView @JvmOverloads constructor(
             value?.let { syncFromEngine(it) }
             if (isSurfaceValid) maybeDeliverViewport(width, height)
             maybeDeliverEnvironment()
+            if (hasWindowFocus() && legacyInputEngine() != null) inputMethodManager()?.restartInput(this)
             redraw()
         }
 
@@ -534,7 +537,7 @@ class TenunSurfaceView @JvmOverloads constructor(
         if (activeField != newField) {
             // Commit ongoing composition on previous field before transferring focus
             getActiveFieldState().commit("")
-            dispatchActiveFieldChange()
+            legacyInputEngine()?.let { dispatchActiveFieldChange(it) }
             activeField = newField
         }
     }
@@ -551,7 +554,7 @@ class TenunSurfaceView @JvmOverloads constructor(
 
     override fun onCheckIsTextEditor(): Boolean = if (sceneHolder.current != null) {
         textInputSession.current != null && displaySceneEngine() != null
-    } else !sceneHolder.hasRejection && engine?.isDisposed == false
+    } else legacyInputEngine() != null
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
         if (sceneHolder.current != null) {
@@ -576,38 +579,30 @@ class TenunSurfaceView @JvmOverloads constructor(
             textInputConnection = connection
             return connection
         }
-        if (sceneHolder.hasRejection) return null
-        // The reference notes application retains its independent legacy path.
+        // Legacy notes have no wire session or generation. Capture a local
+        // generation as well as the engine so even A → B → A retires A's old connection.
+        val owner = legacyInputEngine() ?: return null
+        val generation = ++legacyInputGeneration
         outAttrs.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         outAttrs.imeOptions = EditorInfo.IME_ACTION_DONE
 
         return object : BaseInputConnection(this, true) {
-            override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
-                val str = text?.toString() ?: ""
-                Log.d(TAG, "IME commitText len=${str.length}")
-                getActiveFieldState().commit(str)
-                dispatchActiveFieldChange()
+            private fun editField(edit: (EditableFieldState) -> Unit): Boolean {
+                if (generation != legacyInputGeneration || legacyInputEngine() !== owner) return false
+                edit(getActiveFieldState())
+                dispatchActiveFieldChange(owner)
                 redraw()
                 return true
             }
 
-            override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
-                val str = text?.toString() ?: ""
-                Log.d(TAG, "IME setComposingText len=${str.length}")
-                // Replaces current composing span (not simple append)
-                getActiveFieldState().setComposing(str)
-                dispatchActiveFieldChange()
-                redraw()
-                return true
-            }
+            override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean =
+                editField { it.commit(text?.toString() ?: "") }
 
-            override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
-                Log.d(TAG, "IME deleteSurroundingText before=$beforeLength")
-                getActiveFieldState().deleteSurrounding(beforeLength)
-                dispatchActiveFieldChange()
-                redraw()
-                return true
-            }
+            override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean =
+                editField { it.setComposing(text?.toString() ?: "") }
+
+            override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean =
+                editField { it.deleteSurrounding(beforeLength) }
         }
     }
 
@@ -625,7 +620,12 @@ class TenunSurfaceView @JvmOverloads constructor(
         return super.onKeyUp(keyCode, event)
     }
 
-    private fun dispatchActiveFieldChange() {
+    private fun legacyInputEngine(): TenunEngine? = engine?.takeIf {
+        acceptsTextInput && !it.isDisposed && sceneHolder.current == null && !sceneHolder.hasRejection
+    }
+
+    private fun dispatchActiveFieldChange(owner: TenunEngine) {
+        if (legacyInputEngine() !== owner) return
         val state = getActiveFieldState()
         // JSONObject escapes the value: raw interpolation would emit invalid
         // JSON when the text contains quotes/backslashes, and the app's
@@ -634,10 +634,8 @@ class TenunSurfaceView @JvmOverloads constructor(
             .put("field", activeField)
             .put("value", state.displayText)
             .toString()
-        engine?.let { eng ->
-            val sceneJson = eng.dispatchAction("SET_FIELD", payload)
-            syncFromScene(sceneJson, eng)
-        }
+        val sceneJson = owner.dispatchAction("SET_FIELD", payload)
+        syncFromScene(sceneJson, owner)
     }
 
     fun syncFromScene(sceneJson: String) {
@@ -689,6 +687,7 @@ class TenunSurfaceView @JvmOverloads constructor(
         val transitionSource = sceneHolder.current
         when (sceneHolder.apply(sceneJson, source) { acknowledgeSceneResult(source, it, accepted = true) }) {
             SceneHolder.Outcome.APPLIED -> {
+                if (transitionSource == null) legacyInputGeneration++
                 val applied = sceneHolder.current!!
                 // TN-183: the scroll extent follows the commit, not the
                 // first draw — a laid-out-but-not-yet-drawn view clamps
@@ -729,7 +728,9 @@ class TenunSurfaceView @JvmOverloads constructor(
         try {
             val root = JSONObject(sceneJson)
             val children = root.optJSONObject("root")?.optJSONArray("children") ?: return false
-            endDisplayTextInput(notifyRuntime = false)
+            if (sceneHolder.current != null || sceneHolder.hasRejection) {
+                endDisplayTextInput(notifyRuntime = false)
+            }
             sceneHolder.clear()
             onSemanticsCommitted(null)
             entries.clear()
@@ -864,6 +865,7 @@ class TenunSurfaceView @JvmOverloads constructor(
     }
 
     private fun endDisplayTextInput(notifyRuntime: Boolean) {
+        legacyInputGeneration++
         val input = textInputSession.current
         val owner = displaySceneEngine()
         val sceneGen = sceneHolder.current?.sceneGen

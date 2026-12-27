@@ -211,6 +211,42 @@ class DisplayListTextInputTest {
         }
     }
 
+    @Test
+    fun retainedLegacyConnectionCannotEditReplacementOrReviveAfterSwappingBack() {
+        instrumentation.runOnMainSync {
+            val first = TenunEngine(LEGACY_BUNDLE.toByteArray(Charsets.UTF_8))
+            val second = TenunEngine(LEGACY_BUNDLE.toByteArray(Charsets.UTF_8))
+            val view = TenunSurfaceView(instrumentation.targetContext)
+            fun value(engine: TenunEngine) = engine.dispatchActionResult("TEST_VALUE", "{}")
+            try {
+                view.engine = first
+                val old = connection(view)
+                assertTrue(old.commitText("first", 1))
+                assertEquals("first", value(first))
+                view.engine = second
+                val current = connection(view)
+                assertTrue(current.commitText("next", 1))
+                assertTrue(current.setComposingText("!", 1))
+                assertEquals("next!", value(second))
+                assertFalse(old.commitText("wrong engine", 1))
+                assertFalse(old.setComposingText("wrong composition", 1))
+                assertFalse(old.deleteSurroundingText(1, 0))
+                assertEquals("next!", value(second))
+                assertEquals("next!", view.getActiveFieldState().displayText)
+                assertEquals("first", value(first))
+
+                view.engine = first
+                assertFalse(old.commitText("still retired", 1))
+                assertFalse(current.deleteSurroundingText(1, 0))
+                assertEquals("first", value(first))
+            } finally {
+                view.engine = null
+                first.destroy()
+                second.destroy()
+            }
+        }
+    }
+
     private fun touch(view: TenunSurfaceView, action: Int) {
         val now = SystemClock.uptimeMillis()
         val event = MotionEvent.obtain(now, now, action, 20f, 30f, 0)
@@ -479,6 +515,23 @@ class DisplayListTextInputTest {
             .ops.filterIsInstance<DisplayListScene.Op.TextInputOp>().single().input
 
     companion object {
+        private val LEGACY_BUNDLE = """
+            (function () {
+              var value = '';
+              function commit() {
+                tenun_commit(JSON.stringify({root:{children:[{type:'input',field:'title',value:value}]}}));
+              }
+              globalThis.__tenun_dispatch_action = function (action, payloadJson) {
+                if (action === 'TEST_VALUE') return value;
+                if (action !== 'SET_FIELD') throw new Error('unknown action');
+                value = JSON.parse(payloadJson).value;
+                commit();
+                return '{}';
+              };
+              commit();
+            })();
+        """.trimIndent()
+
         private val NESTED_BUNDLE = """
             (function () {
               var input = {op:'text-input', id:'title', x:10, y:20, w:280, h:64,

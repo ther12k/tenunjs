@@ -156,6 +156,10 @@ export class GalleryRuntime {
     return this.app.rejectScene(sceneGen, diagnostic);
   }
 
+  acceptedSceneGen() {
+    return this.app.acceptedSceneGen();
+  }
+
   /** Delegate the async-settlement repaint signal to the public runtime. */
   onStateInvalidation(listener: () => void): () => void {
     return this.app.onStateInvalidation(listener);

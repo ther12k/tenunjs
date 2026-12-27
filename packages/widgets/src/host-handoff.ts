@@ -65,6 +65,8 @@ export interface HandoffApplication {
    */
   acceptScene?(sceneGen: number): SceneAcceptanceResult;
   rejectScene?(sceneGen: number, diagnostic?: string): SceneAcceptanceResult;
+  /** Optional liveness check for recovery. Without it, propose fresh bytes. */
+  acceptedSceneGen?(): number | undefined;
   exportState(): unknown;
   stateSchema(): number;
   route(): string;
@@ -353,7 +355,11 @@ export function installHostHandoff(options: HostHandoffOptions): HostHandoff {
         // byte-identical recovery when the outstanding proposal is unchanged.
         const authority = lastAccepted ?? last;
         const authorityGen = authority === null ? undefined : (JSON.parse(authority) as DisplayListScene).sceneGen;
-        const canReplay = authority === lastAccepted || authorityGen === undefined || proposedByGen.has(authorityGen);
+        const canReplay = authorityGen === undefined || (authority === lastAccepted
+          // Last accepted describes host history, not necessarily live input
+          // bindings (viewport, inset, route and restore can retire them).
+          ? app.acceptedSceneGen?.() === authorityGen
+          : proposedByGen.has(authorityGen));
         if (authority !== null && canReplay && sceneContent(fresh.json) === sceneContent(authority)) {
           last = authority;
           stalePending = false;

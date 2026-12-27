@@ -290,12 +290,52 @@ describe("accepted text scene ownership", () => {
     expect(f.submits).toEqual(["A"]);
   });
 
+  test("a queued IME edit cannot overwrite an unannounced controller value", () => {
+    const f = editorFixture();
+    const a = f.focus();
+    f.state.mode = "B";
+    f.state.value = "server overwrite";
+    expect(() => f.edit(a, "queued edit")).toThrow("STALE_TEXT_REVISION");
+    expect(f.state.value).toBe("server overwrite");
+    expect(f.edits).toEqual([]);
+    const b = f.scene();
+    expect(b.sceneGen).toBe(a.sceneGen! + 1); // reading the current value didn't propose a hidden scene
+    expect(f.field(b)).toMatchObject({ text: "server overwrite", revision: f.field(a).revision + 1 });
+    expect(f.app.acceptedSceneGen()).toBe(a.sceneGen);
+    f.ack(b, "rejected");
+    expect(() => f.edit(a, "another queued edit")).toThrow("STALE_TEXT_REVISION");
+    expect(f.edits).toEqual([]);
+    const c = f.scene();
+    expect(f.ack(c).applied).toBe(true);
+    f.edit(c, "after resync");
+    expect(f.edits).toEqual(["B"]);
+    expect(f.state.value).toBe("after resync");
+  });
+
+  test("stale recovery does not replay a generation retired by inset changes", () => {
+    // On a design-width-only screen, INSET retires bindings but leaves the
+    // actual scene content identical. Host rejection must not revive A.
+    const f = editorFixture();
+    const a = f.focus();
+    f.send("INSET", { ime: 37 });
+    const b = f.scene();
+    expect(b).toEqual({ ...a, sceneGen: b.sceneGen });
+    expect(f.ack(b, "rejected").applied).toBe(true);
+    expect(f.app.acceptedSceneGen()).toBeUndefined();
+    expect(() => f.edit(a, "late edit")).toThrow("STALE_TEXT_SESSION");
+    const recovered = f.scene();
+    expect(recovered.sceneGen).toBeGreaterThan(b.sceneGen!);
+    expect(recovered).toEqual({ ...a, sceneGen: recovered.sceneGen });
+    expect(f.ack(recovered).applied).toBe(true);
+    f.edit(recovered, "valid after recovery");
+    expect(f.state.value).toBe("valid after recovery");
+  });
+
   test("headless stale-edit recovery promotes the new bytes and their bindings together", () => {
     const f = editorFixture(true);
     const a = f.focus();
     f.state.value = "server overwrite";
-    // Force a typed stale revision while rendering authority that differs from A.
-    expect(() => f.send("TEXT_BLUR", { ...f.identity(a), baseRevision: 99 })).toThrow("STALE_TEXT_REVISION");
+    expect(() => f.edit(a, "stale edit")).toThrow("STALE_TEXT_REVISION");
     const recovered = f.scene();
     expect(recovered.sceneGen).toBeGreaterThan(a.sceneGen!);
     expect(f.field(recovered).text).toBe("server overwrite");

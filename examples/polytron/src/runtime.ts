@@ -523,6 +523,10 @@ export class WasherRuntime {
     return this.app.rejectScene(sceneGen, diagnostic);
   }
 
+  acceptedSceneGen() {
+    return this.app.acceptedSceneGen();
+  }
+
   onStateInvalidation(listener: () => void): () => void {
     return this.app.onStateInvalidation(listener);
   }

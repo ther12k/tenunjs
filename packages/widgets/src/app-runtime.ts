@@ -647,6 +647,43 @@ export class ApplicationRuntime {
    */
   render(): ApplicationRender {
     this.assertLive();
+    let fields: Map<string, TextFieldBinding>;
+    const { scene, semanticScene, tapRuns, textFields } = this.lowerCurrentScreen((id) => this.focusTextInput(fields.get(id)));
+    fields = new Map(textFields.map((binding) => [binding.props.id, binding]));
+    const focused = textFields.find((binding) => binding.descriptor.focused)?.descriptor;
+    const textInput = focused ? {
+      id: focused.id, sessionId: focused.sessionId, revision: focused.revision,
+      text: focused.text, selection: focused.selection, composing: focused.composing,
+    } : undefined;
+    this.textFields = fields;
+    // Old hosts have no ack; retain eager reconciliation for that path only.
+    if (!this.sceneAcceptanceActive) this.activeTextInput = textInput;
+    this.lastTapRuns = tapRuns;
+    // P1-01: this render PROPOSES a candidate generation; it does not
+    // publish. Pending retention is bounded; accepted bindings are pinned.
+    const sceneGen = this.nextSceneGen;
+    if (!Number.isSafeInteger(sceneGen)) {
+      throw new ApplicationRuntimeError("INVALID_VIEW", "scene generations are exhausted");
+    }
+    this.nextSceneGen++;
+    this.pendingBindings.set(sceneGen, { route: this.current, tapRuns, textFields: fields, textInput,
+      textInputEpoch: this.textInputEpoch });
+    while (this.pendingBindings.size > 8) {
+      const oldest = this.pendingBindings.keys().next().value as number;
+      this.pendingBindings.delete(oldest);
+    }
+    // TN-169 burst semantics: every commit of the navigation burst carries
+    // the stamp; the next dispatch entry clears it (see dispatch).
+    if (this.pendingTransition !== null) {
+      scene.transition = this.pendingTransition;
+    }
+    return semanticScene !== undefined
+      ? { scene, semanticScene, tapRuns, sceneGen }
+      : { scene, tapRuns, sceneGen };
+  }
+
+  /** Lower without changing scene ownership or reconciling the active session. */
+  private lowerCurrentScreen(focus: (id: string) => void) {
     const session = this.sessions.get(this.current) ?? this.mount(this.current);
     this.sessions.set(this.current, session);
     const rootCtx = this.getWidgetContext();
@@ -668,50 +705,15 @@ export class ApplicationRuntime {
     const effective = this.imeInset > 0 && typeof base === "object"
       ? { width: base.width, height: Math.max(1, base.height - this.imeInset) }
       : base;
-    let fields: Map<string, TextFieldBinding>;
-    const { scene, semanticScene, tapRuns, textFields } = layoutScreen(this.theme, tree, effective, {
+    return layoutScreen(this.theme, tree, effective, {
       active: this.activeTextInput,
-      focus: (id) => this.focusTextInput(fields.get(id)),
+      focus,
     }, {
       palette: this.slotPalette,
       locale: this.locale,
       textScale: this.textScale,
       platform: this.platform,
     });
-    fields = new Map(textFields.map((binding) => [binding.props.id, binding]));
-    const focused = textFields.find((binding) => binding.descriptor.focused)?.descriptor;
-    const textInput = focused ? {
-      id: focused.id, sessionId: focused.sessionId, revision: focused.revision,
-      text: focused.text, selection: focused.selection, composing: focused.composing,
-    } : undefined;
-    this.textFields = fields;
-    // Old hosts have no ack; retain eager reconciliation for that path only.
-    if (!this.sceneAcceptanceActive) this.activeTextInput = textInput;
-    this.lastTapRuns = tapRuns;
-    // P1-01: this render PROPOSES a candidate generation; it does not
-    // publish. The accepted bindings stay authoritative for
-    // generation-tagged dispatch until the host acknowledges this
-    // candidate. Pending retention is bounded (oldest evicted first);
-    // the accepted generation is pinned outside this map.
-    const sceneGen = this.nextSceneGen;
-    if (!Number.isSafeInteger(sceneGen)) {
-      throw new ApplicationRuntimeError("INVALID_VIEW", "scene generations are exhausted");
-    }
-    this.nextSceneGen++;
-    this.pendingBindings.set(sceneGen, { route: this.current, tapRuns, textFields: fields, textInput,
-      textInputEpoch: this.textInputEpoch });
-    while (this.pendingBindings.size > 8) {
-      const oldest = this.pendingBindings.keys().next().value as number;
-      this.pendingBindings.delete(oldest);
-    }
-    // TN-169 burst semantics: every commit of the navigation burst carries
-    // the stamp; the next dispatch entry clears it (see dispatch).
-    if (this.pendingTransition !== null) {
-      scene.transition = this.pendingTransition;
-    }
-    return semanticScene !== undefined
-      ? { scene, semanticScene, tapRuns, sceneGen }
-      : { scene, tapRuns, sceneGen };
   }
 
   /**
@@ -800,6 +802,16 @@ export class ApplicationRuntime {
     if (normalized === "TEXT_EDIT") {
       const edit = validateTextEditEvent(payload);
       const field = this.requireTextInput(edit);
+      if (this.sceneAcceptanceActive) {
+        // The controller can write a new value without a host repaint. Read
+        // that value without adopting the latest layout's callbacks, focus or
+        // bindings: only the accepted field can receive the edit.
+        const live = this.lowerCurrentScreen(() => undefined).textFields.find(({ props }) => props.id === edit.id);
+        if (!live) throw new TextInputError("STALE_TEXT_SESSION", "Text input field is no longer present");
+        if (live.props.value !== field.props.value) {
+          throw new TextInputError("STALE_TEXT_REVISION", "Controlled text changed since the accepted scene");
+        }
+      }
       // Numeric-intent fields fail closed on out-of-contract content (a paste or
       // IME leaking letters into a number field). The draft is not adopted; the
       // handoff republishes authority so the host resyncs its editable.
