@@ -953,8 +953,11 @@ export class ApplicationRuntime {
       // The controller can change without a host repaint. Inspect the live
       // descriptor without adopting its callbacks or changing scene ownership.
       const live = this.lowerCurrentScreen(() => undefined).textFields.find(({ props }) => props.id === identity.id)?.descriptor;
-      if (!live?.focused || live.sessionId !== identity.sessionId) {
-        throw new TextInputError("STALE_TEXT_SESSION", "Text input field is no longer editable");
+      const accepted = field.descriptor;
+      if (!live?.focused || live.sessionId !== identity.sessionId ||
+          live.keyboardType !== accepted.keyboardType || live.readOnly !== accepted.readOnly ||
+          live.returnAction !== accepted.returnAction) {
+        throw new TextInputError("STALE_TEXT_SESSION", "Text input field is no longer editable under the accepted constraints");
       }
       if (live.revision !== identity.baseRevision) {
         throw new TextInputError("STALE_TEXT_REVISION", "Controlled text changed since the accepted scene");

@@ -590,8 +590,11 @@ class TenunSurfaceView @JvmOverloads constructor(
         outAttrs.imeOptions = EditorInfo.IME_ACTION_DONE
 
         return object : BaseInputConnection(this, true) {
+            // Android delivers this connection's callbacks on the view thread.
+            // Reject off-thread calls so the check and edit cannot race a view update.
             private fun isCurrent(): Boolean =
-                generation == legacyInputGeneration && legacyInputEngine() === owner
+                Looper.myLooper() == Looper.getMainLooper() &&
+                    generation == legacyInputGeneration && legacyInputEngine() === owner
 
             private fun editField(edit: (EditableFieldState) -> Unit): Boolean {
                 if (!isCurrent()) return false
@@ -610,16 +613,41 @@ class TenunSurfaceView @JvmOverloads constructor(
             override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean =
                 editField { it.deleteSurrounding(beforeLength) }
 
-            // The base class forwards key events and rich content to the
-            // window/view, not to the engine captured by this connection.
-            override fun sendKeyEvent(event: KeyEvent): Boolean =
-                isCurrent() && super.sendKeyEvent(event)
+            // BaseInputConnection queues keys to the window, where a replacement
+            // editor could receive them. Consume supported keys here instead.
+            override fun sendKeyEvent(event: KeyEvent): Boolean {
+                if (!isCurrent()) return false
+                val down = event.action == KeyEvent.ACTION_DOWN
+                if (!down && event.action != KeyEvent.ACTION_UP) return false
+                return when (event.keyCode) {
+                    KeyEvent.KEYCODE_DEL -> !down || editField {
+                        val text = it.composingText.ifEmpty { it.committedText }
+                        if (text.isNotEmpty()) {
+                            val codePoint = Character.codePointBefore(text, text.length)
+                            it.deleteSurrounding(Character.charCount(codePoint))
+                        }
+                    }
+                    KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER ->
+                        !down || performEditorAction(EditorInfo.IME_ACTION_DONE)
+                    else -> {
+                        val codePoint = event.unicodeChar
+                        Character.isValidCodePoint(codePoint) && !Character.isISOControl(codePoint) &&
+                            !event.isCtrlPressed && (!down || commitText(String(Character.toChars(codePoint)), 1))
+                    }
+                }
+            }
 
-            override fun performEditorAction(actionCode: Int): Boolean =
-                isCurrent() && super.performEditorAction(actionCode)
+            override fun performEditorAction(actionCode: Int): Boolean {
+                // The base action synthesizes Enter. Legacy Done only finishes
+                // composition; adding a note still requires the Add Entry button.
+                if (!isCurrent() || (actionCode != EditorInfo.IME_ACTION_DONE &&
+                        actionCode != EditorInfo.IME_ACTION_UNSPECIFIED)) return false
+                return getActiveFieldState().composingText.isEmpty() || editField { it.commit("") }
+            }
 
-            override fun commitContent(inputContentInfo: InputContentInfo, flags: Int, opts: Bundle?): Boolean =
-                isCurrent() && super.commitContent(inputContentInfo, flags, opts)
+            // The base implementation redirects rich content to the target view.
+            // Legacy fields are plain text and have no owner-bound content handler.
+            override fun commitContent(inputContentInfo: InputContentInfo, flags: Int, opts: Bundle?): Boolean = false
 
             // Other inherited editing methods (selection, replacement,
             // code-point deletion, etc.) must not access even the local buffer

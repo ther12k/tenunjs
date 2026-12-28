@@ -12,7 +12,7 @@ import { defineScreen } from "@tenunjs/core";
 import { jsx, jsxs } from "@tenunjs/jsx-runtime";
 import {
   ApplicationRuntime, Button, Column, GestureDetector, installHostHandoff, Text, TextField,
-  type DisplayListScene, type TextInputOp,
+  type DisplayListScene, type TextInputAction, type TextInputOp, type TextKeyboardType,
 } from "../src/index";
 
 const theme = {
@@ -201,15 +201,16 @@ describe("P1-01 scene generation ownership", () => {
 });
 
 function editorFixture(headless = false) {
-  const state = { mode: "A", value: "initial", readOnly: false, visible: true };
+  const state = { mode: "A", value: "initial", readOnly: false, visible: true,
+    keyboardType: "text" as TextKeyboardType, inputAction: "done" as TextInputAction };
   const edits: string[] = [];
   const submits: string[] = [];
   const main = defineScreen({
     name: "Main", initialState: () => state, actions: {},
     view: () => {
-      const { mode, value, readOnly } = state;
+      const { mode, value, readOnly, keyboardType, inputAction } = state;
       return state.visible ? jsx(TextField, {
-        id: "title", value, readOnly,
+        id: "title", value, readOnly, keyboardType, inputAction,
         onChanged: (text: string) => { edits.push(mode); state.value = text; },
         onSubmitted: () => submits.push(mode),
       }) : jsx(Text, { children: "No editor" });
@@ -262,6 +263,30 @@ describe("accepted text scene ownership", () => {
     f.send("TEXT_SUBMIT", f.identity(c));
     expect(f.submits).toEqual(["B"]); // C captured mode B, not the later, rejected D
   });
+
+  test.each(["keyboardType", "returnAction"] as const)(
+    "unannounced %s change blocks edits and submits from the accepted scene", (constraint) => {
+      const f = editorFixture();
+      f.state.value = "123"; // valid under both the old and new keyboard constraints
+      const a = f.focus();
+      if (constraint === "keyboardType") f.state.keyboardType = "number";
+      else f.state.inputAction = "next";
+
+      expect(() => f.edit(a, "letters")).toThrow("STALE_TEXT_SESSION");
+      expect(() => f.send("TEXT_SUBMIT", f.identity(a))).toThrow("STALE_TEXT_SESSION");
+      expect(f.state.value).toBe("123");
+      expect(f.edits).toEqual([]);
+      expect(f.submits).toEqual([]);
+      expect(f.app.acceptedSceneGen()).toBe(a.sceneGen);
+
+      const b = f.scene();
+      expect(f.field(b)).toMatchObject({ focused: true, sessionId: f.field(a).sessionId });
+      expect(f.ack(b).applied).toBe(true);
+      f.edit(b, "456");
+      expect(f.state.value).toBe("456");
+      expect(f.edits).toEqual(["A"]);
+    },
+  );
 
   test("unannounced readOnly blocks edits even while the old scene is retained", () => {
     const f = editorFixture();

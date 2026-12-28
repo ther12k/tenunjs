@@ -251,12 +251,12 @@ class DisplayListTextInputTest {
     }
 
     @Test
-    fun retainedLegacyConnectionCannotForwardWindowKeysIntoTheReplacementEditor() {
+    fun liveLegacyKeysEditSynchronouslyAndNeverReachTheReplacementEditor() {
         val scenario = ActivityScenario.launch(MainActivity::class.java)
         lateinit var view: TenunSurfaceView
         val engines = mutableListOf<TenunEngine>()
         lateinit var old: InputConnection
-        var deleteKeys = 0
+        var windowKeys = 0
         try {
             scenario.onActivity { activity ->
                 view = TenunSurfaceView(activity)
@@ -264,8 +264,8 @@ class DisplayListTextInputTest {
                 val match = ViewGroup.LayoutParams.MATCH_PARENT
                 activity.addContentView(view, ViewGroup.LayoutParams(match, match))
                 assertTrue(view.requestFocus())
-                view.setOnKeyListener { _, keyCode, event ->
-                    if (keyCode == KeyEvent.KEYCODE_DEL && event.action == KeyEvent.ACTION_DOWN) deleteKeys++
+                view.setOnKeyListener { _, keyCode, _ ->
+                    if (keyCode == KeyEvent.KEYCODE_DEL || keyCode == KeyEvent.KEYCODE_ENTER) windowKeys++
                     false
                 }
                 view.engine = legacy
@@ -273,20 +273,26 @@ class DisplayListTextInputTest {
             instrumentation.waitForIdleSync()
             scenario.onActivity {
                 old = connection(view)
-                // A live legacy connection can still forward keys. Don't use
-                // its return value: BaseInputConnection reports false even when it sends.
-                old.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL))
-                old.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL))
-            }
-            instrumentation.waitForIdleSync()
-            scenario.onActivity {
-                assertEquals(1, deleteKeys)
+                assertTrue(old.commitText("A😀", 1))
+                assertTrue(old.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL)))
+                assertTrue(old.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL)))
+                assertEquals("A", engines.first().dispatchActionResult("TEST_VALUE", "{}"))
+                assertTrue(old.setComposingText("B", 1))
+                assertTrue(old.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER)))
+                assertTrue(old.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER)))
+                assertEquals("AB", view.getActiveFieldState().committedText)
+                assertTrue(old.setComposingText("C", 1))
+                assertTrue(old.performEditorAction(EditorInfo.IME_ACTION_DONE))
+                assertEquals("ABC", view.getActiveFieldState().committedText)
+
+                // Swap in the same main-thread turn as sendKeyEvent/Done,
+                // before any queued window event would have been delivered.
                 val replacement = TenunEngine(BUNDLE.toByteArray(Charsets.UTF_8)).also { engines.add(it) }
                 view.engine = replacement
+                connection(view)
             }
             instrumentation.waitForIdleSync()
             scenario.onActivity {
-                connection(view) // install the current display-list key target
                 assertFalse(old.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL)))
                 assertFalse(old.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL)))
                 assertFalse(old.performEditorAction(EditorInfo.IME_ACTION_DONE))
@@ -295,7 +301,7 @@ class DisplayListTextInputTest {
             }
             instrumentation.waitForIdleSync()
             scenario.onActivity {
-                assertEquals("no stale key reached the view", 1, deleteKeys)
+                assertEquals("no legacy key reached the window's key target", 0, windowKeys)
                 assertEquals("A😀BC", descriptor(view).text)
                 assertEquals(0L, descriptor(view).revision)
                 assertTrue(descriptor(view).focused)
