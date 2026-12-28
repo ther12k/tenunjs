@@ -274,10 +274,17 @@ class DisplayListTextInputTest {
             scenario.onActivity {
                 old = connection(view)
                 assertTrue(old.commitText("A😀", 1))
+                val now = SystemClock.uptimeMillis()
+                assertFalse(old.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN,
+                    KeyEvent.KEYCODE_DEL, 0, KeyEvent.META_CTRL_ON)))
+                assertEquals("A😀", engines.first().dispatchActionResult("TEST_VALUE", "{}"))
                 assertTrue(old.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL)))
                 assertTrue(old.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL)))
                 assertEquals("A", engines.first().dispatchActionResult("TEST_VALUE", "{}"))
                 assertTrue(old.setComposingText("B", 1))
+                assertFalse(old.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN,
+                    KeyEvent.KEYCODE_ENTER, 0, KeyEvent.META_CTRL_ON)))
+                assertEquals("B", view.getActiveFieldState().composingText)
                 assertTrue(old.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER)))
                 assertTrue(old.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER)))
                 assertEquals("AB", view.getActiveFieldState().committedText)

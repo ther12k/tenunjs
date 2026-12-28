@@ -617,6 +617,8 @@ class TenunSurfaceView @JvmOverloads constructor(
             // editor could receive them. Consume supported keys here instead.
             override fun sendKeyEvent(event: KeyEvent): Boolean {
                 if (!isCurrent()) return false
+                val shortcuts = KeyEvent.META_CTRL_ON or KeyEvent.META_META_ON or KeyEvent.META_ALT_ON
+                if ((KeyEvent.normalizeMetaState(event.metaState) and shortcuts) != 0) return false
                 val down = event.action == KeyEvent.ACTION_DOWN
                 if (!down && event.action != KeyEvent.ACTION_UP) return false
                 return when (event.keyCode) {
@@ -632,7 +634,7 @@ class TenunSurfaceView @JvmOverloads constructor(
                     else -> {
                         val codePoint = event.unicodeChar
                         Character.isValidCodePoint(codePoint) && !Character.isISOControl(codePoint) &&
-                            !event.isCtrlPressed && (!down || commitText(String(Character.toChars(codePoint)), 1))
+                            (!down || commitText(String(Character.toChars(codePoint)), 1))
                     }
                 }
             }
