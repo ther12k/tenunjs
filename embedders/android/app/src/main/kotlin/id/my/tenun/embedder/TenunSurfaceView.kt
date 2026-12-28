@@ -642,9 +642,9 @@ class TenunSurfaceView @JvmOverloads constructor(
             override fun performEditorAction(actionCode: Int): Boolean {
                 // The base action synthesizes Enter. Legacy Done only finishes
                 // composition; adding a note still requires the Add Entry button.
-                if (!isCurrent() || (actionCode != EditorInfo.IME_ACTION_DONE &&
-                        actionCode != EditorInfo.IME_ACTION_UNSPECIFIED)) return false
-                return getActiveFieldState().composingText.isEmpty() || editField { it.commit("") }
+                if (actionCode != EditorInfo.IME_ACTION_DONE &&
+                    actionCode != EditorInfo.IME_ACTION_UNSPECIFIED) return false
+                return finishComposingText()
             }
 
             // The base implementation redirects rich content to the target view.
@@ -653,14 +653,17 @@ class TenunSurfaceView @JvmOverloads constructor(
 
             // Other inherited editing methods (selection, replacement,
             // code-point deletion, etc.) must not access even the local buffer
-            // once this connection is retired. These two report success even
-            // without a buffer in the base class, so guard them explicitly.
+            // once this connection is retired.
             override fun getEditable(): Editable? = if (isCurrent()) super.getEditable() else null
 
-            override fun finishComposingText(): Boolean = isCurrent() && super.finishComposingText()
+            override fun finishComposingText(): Boolean {
+                if (!isCurrent()) return false
+                return getActiveFieldState().composingText.isEmpty() || editField { it.commit("") }
+            }
 
-            override fun setComposingRegion(start: Int, end: Int): Boolean =
-                isCurrent() && super.setComposingRegion(start, end)
+            // Legacy composition tracks appended text, not spans over existing
+            // text. Don't report success for a span in the unrelated base buffer.
+            override fun setComposingRegion(start: Int, end: Int): Boolean = false
         }
     }
 

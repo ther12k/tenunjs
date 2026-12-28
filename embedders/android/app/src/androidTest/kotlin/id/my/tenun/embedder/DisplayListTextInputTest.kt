@@ -285,12 +285,18 @@ class DisplayListTextInputTest {
                 assertFalse(old.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN,
                     KeyEvent.KEYCODE_ENTER, 0, KeyEvent.META_CTRL_ON)))
                 assertEquals("B", view.getActiveFieldState().composingText)
+                assertFalse(old.setComposingRegion(0, 1))
+                assertTrue(old.finishComposingText())
+                assertEquals("AB", view.getActiveFieldState().committedText)
+                assertEquals("", view.getActiveFieldState().composingText)
+                assertTrue(old.setComposingText("C", 1))
                 assertTrue(old.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER)))
                 assertTrue(old.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER)))
-                assertEquals("AB", view.getActiveFieldState().committedText)
-                assertTrue(old.setComposingText("C", 1))
-                assertTrue(old.performEditorAction(EditorInfo.IME_ACTION_DONE))
                 assertEquals("ABC", view.getActiveFieldState().committedText)
+                assertEquals("ABC", engines.first().dispatchActionResult("TEST_VALUE", "{}"))
+                assertTrue(old.setComposingText("D", 1))
+                assertTrue(old.performEditorAction(EditorInfo.IME_ACTION_DONE))
+                assertEquals("ABCD", view.getActiveFieldState().committedText)
 
                 // Swap in the same main-thread turn as sendKeyEvent/Done,
                 // before any queued window event would have been delivered.
