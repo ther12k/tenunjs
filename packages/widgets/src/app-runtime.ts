@@ -173,39 +173,76 @@ function isSnapshotPrototype(prototype: object, intrinsic: ObjectConstructor | A
 /** Copy plain record and array data without normalizing through JSON or
  *  requiring structuredClone (a bare QuickJS host need not provide it).
  *  Custom objects and objects with accessors or serializers retain their
- *  existing references, outside the detached-data guarantee. */
+ *  existing references, outside the detached-data guarantee.
+ *
+ *  The walk is iterative (explicit stack, one frame per open record/array)
+ *  rather than recursive, so nesting depth is bounded by heap, not by the
+ *  call stack: a 25,000-deep plain-record state copies without overflowing
+ *  (PR #300 fix-forward, issue #336). A copy shell is registered in `copies`
+ *  before its children are visited, so cycles and shared references keep
+ *  their identity; descriptors are only defined on the shell once every
+ *  child has been replaced by its copy, which keeps frozen and
+ *  non-extensible sources copyable exactly as before. */
 function copySnapshotData(value: unknown, copies: WeakMap<object, object>): unknown {
-  if (value === null || typeof value !== "object") return value;
-  const existing = copies.get(value);
-  if (existing !== undefined) return existing;
+  interface Frame {
+    readonly source: object;
+    readonly copy: object;
+    readonly properties: Record<PropertyKey, PropertyDescriptor>;
+    readonly keys: PropertyKey[];
+    index: number;
+  }
 
-  const prototype = Object.getPrototypeOf(value);
-  const array = Array.isArray(value);
-  if (prototype !== null && !isSnapshotPrototype(prototype, array ? Array : Object)) return value;
-  const properties = Object.getOwnPropertyDescriptors(value) as Record<PropertyKey, PropertyDescriptor>;
-  const keys = Reflect.ownKeys(properties);
-  // Leave executable properties to the existing serializer, with their original receiver.
-  if (keys.some((key) => {
-    const property = properties[key];
-    return !("value" in property) || (key === "toJSON" && typeof property.value === "function");
-  })) return value;
-  if (!Object.hasOwn(properties, "toJSON")) {
-    for (let parent = prototype; parent !== null; parent = Object.getPrototypeOf(parent)) {
-      const serializer = Object.getOwnPropertyDescriptor(parent, "toJSON");
-      if (serializer === undefined) continue;
-      if (!("value" in serializer) || typeof serializer.value === "function") return value;
-      break;
+  // Start copying one value: returns the value to store in the parent
+  // descriptor (primitive / by-reference passthrough / existing copy /
+  // fresh shell) plus, for a fresh shell, the frame that fills it in.
+  const start = (input: unknown): { copied: unknown; frame?: Frame } => {
+    if (input === null || typeof input !== "object") return { copied: input };
+    const existing = copies.get(input);
+    if (existing !== undefined) return { copied: existing };
+
+    const prototype = Object.getPrototypeOf(input);
+    const array = Array.isArray(input);
+    if (prototype !== null && !isSnapshotPrototype(prototype, array ? Array : Object)) {
+      return { copied: input };
+    }
+    const properties = Object.getOwnPropertyDescriptors(input) as Record<PropertyKey, PropertyDescriptor>;
+    const keys = Reflect.ownKeys(properties);
+    // Leave executable properties to the existing serializer, with their original receiver.
+    if (keys.some((key) => {
+      const property = properties[key];
+      return !("value" in property) || (key === "toJSON" && typeof property.value === "function");
+    })) return { copied: input };
+    if (!Object.hasOwn(properties, "toJSON")) {
+      for (let parent = prototype; parent !== null; parent = Object.getPrototypeOf(parent)) {
+        const serializer = Object.getOwnPropertyDescriptor(parent, "toJSON");
+        if (serializer === undefined) continue;
+        if (!("value" in serializer) || typeof serializer.value === "function") return { copied: input };
+        break;
+      }
+    }
+
+    const copy: object = array ? Object.setPrototypeOf([], prototype) : Object.create(prototype);
+    copies.set(input, copy);
+    return { copied: copy, frame: { source: input, copy, properties, keys, index: 0 } };
+  };
+
+  const root = start(value);
+  if (root.frame === undefined) return root.copied;
+  const stack: Frame[] = [root.frame];
+  while (stack.length > 0) {
+    const frame = stack[stack.length - 1]!;
+    if (frame.index < frame.keys.length) {
+      const property = frame.properties[frame.keys[frame.index++]!]!;
+      const child = start(property.value);
+      property.value = child.copied;
+      if (child.frame !== undefined) stack.push(child.frame);
+    } else {
+      stack.pop();
+      Object.defineProperties(frame.copy, frame.properties);
+      if (!Object.isExtensible(frame.source)) Object.preventExtensions(frame.copy);
     }
   }
-
-  const copy: object = array ? Object.setPrototypeOf([], prototype) : Object.create(prototype);
-  copies.set(value, copy);
-  for (const key of keys) {
-    const property = properties[key];
-    property.value = copySnapshotData(property.value, copies);
-  }
-  Object.defineProperties(copy, properties);
-  return Object.isExtensible(value) ? copy : Object.preventExtensions(copy);
+  return root.copied;
 }
 
 interface Session {
