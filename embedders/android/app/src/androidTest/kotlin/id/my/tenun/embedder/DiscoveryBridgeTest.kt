@@ -131,32 +131,42 @@ class DiscoveryBridgeTest {
 
     @Test
     fun aCancelledBrowseIsSilencedRegardlessOfStartOrdering() {
-        // Callback ordering is nondeterministic: browseStarted may arrive
-        // before OR after the cancel dispatch. Both are legitimate — the
-        // frozen contract only demands the browse ends cancelled-or-silent
-        // and delivers nothing afterwards.
-        val pending = fixture.dispatch(
-            "browse",
-            JSONObject().put("serviceType", SERVICE_TYPE).put("cancel", true),
-        )
-        assertTrue(pending.getBoolean("pending"))
-        assertTrue(fixture.dispatch("cancel").getBoolean("ok"))
-        val settled = fixture.awaitResult(10_000)
-        assertNotNull("cancelled browse never settled; events=${fixture.events()}", settled)
-        // Both orderings settle legitimately: cancel first rejects with
-        // cancelled/unavailable; browseStarted first resolves ok=true and
-        // the cancel then silences the live browse (the frozen contract,
-        // pinned by the platform unit test "cancelling AFTER the browse
-        // started silences it too"). What must never happen is delivery
-        // after the cancel — asserted by the quiet check below.
-        if (!settled!!.getBoolean("ok")) {
-            val kind = settled.getJSONObject("failure").getString("kind")
-            assertTrue("unexpected failure kind $kind in $settled", kind == "cancelled" || kind == "unavailable")
-        }
+        val portSocket = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        val advertiser = Advertiser(fixture.appContext)
+        try {
+            advertiser.register(serviceName, SERVICE_TYPE, portSocket.localPort)
+            val pending = fixture.dispatch(
+                "browse",
+                JSONObject().put("serviceType", SERVICE_TYPE).put("cancel", true),
+            )
+            assertTrue(pending.getBoolean("pending"))
+            val cancelled = fixture.dispatch("cancel")
+            assertTrue(cancelled.getBoolean("ok"))
+            val eventsAtCancel = cancelled.getInt("eventsAtCancel")
 
-        val eventsBefore = fixture.events().size
-        val quiet = fixture.awaitQuiet(3_000, eventsBefore)
-        assertTrue("events arrived after cancellation: ${fixture.events().drop(eventsBefore)}", quiet)
+            // We don't force either ordering: browseStarted can beat cancel,
+            // and any found event delivered before cancel is legitimate.
+            val settled = fixture.awaitResult(10_000)
+            assertNotNull("cancelled browse never settled; events=${fixture.events()}", settled)
+            if (settled!!.getBoolean("ok")) {
+                assertTrue("$settled", settled.getJSONObject("value").getBoolean("browse"))
+            } else {
+                val kind = settled.getJSONObject("failure").getString("kind")
+                assertTrue("unexpected failure kind $kind in $settled", kind == "cancelled" || kind == "unavailable")
+            }
+            val stopped = fixture.awaitNativeEvent(10_000) { it.optString("type") == "browseStopped" }
+            assertNotNull("native browseStopped never arrived; events=${fixture.nativeEvents()}", stopped)
+
+            // In either ordering, toggling the service after cancel must not
+            // reach the JS listeners. Keep the same boundary through settlement.
+            advertiser.unregister()
+            advertiser.register(serviceName, SERVICE_TYPE, portSocket.localPort)
+            val quiet = fixture.awaitQuiet(5_000, eventsAtCancel)
+            assertTrue("events arrived after cancellation: ${fixture.events().drop(eventsAtCancel)}", quiet)
+        } finally {
+            advertiser.unregister()
+            portSocket.close()
+        }
     }
 
     private companion object {
@@ -168,10 +178,10 @@ class DiscoveryBridgeTest {
 private class Advertiser(val context: Context) {
     private val nsdManager = context.getSystemService(Context.NSD_SERVICE) as NsdManager
     private var listener: NsdManager.RegistrationListener? = null
-    private val registered = CopyOnWriteArrayList<String>()
 
     fun register(serviceName: String, serviceType: String, port: Int) {
         val done = CountDownLatch(1)
+        val registered = CopyOnWriteArrayList<String>()
         val info = NsdServiceInfo().apply {
             this.serviceName = serviceName
             this.serviceType = serviceType
@@ -317,6 +327,17 @@ internal class DiscoveryBridgeFixture : AutoCloseable {
                 val event = list[i]
                 if (predicate(event)) return event
             }
+            Thread.sleep(50)
+        }
+        return null
+    }
+
+    fun nativeEvents(): List<JSONObject> = eventLog.map { JSONObject(it) }
+
+    fun awaitNativeEvent(timeoutMs: Long, predicate: (JSONObject) -> Boolean): JSONObject? {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        while (System.nanoTime() < deadline) {
+            nativeEvents().firstOrNull(predicate)?.let { return it }
             Thread.sleep(50)
         }
         return null
