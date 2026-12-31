@@ -32,9 +32,9 @@
  *  - The bundle is smoke-run in a script context before any device work:
  *    it must install `__tenun_dispatch_action` and commit a display-list
  *    scene, and the wrapper's entry-export check must pass.
- *  - The input host APK is read-only: the output may not be the same file
- *    (compared by identity, not by path string), and its package/launcher
- *    identity is verified with aapt2 before use.
+ *  - The input host APK is read-only: neither the generated files nor the
+ *    output APK may name it (checked by path and file identity). Its
+ *    package/launcher identity is verified with aapt2 before use.
  *  - A missing `--serial` is a usage error; the device list is never
  *    consulted implicitly.
  *  - Package replacement is refused unless `--replace` is passed, so an
@@ -61,8 +61,8 @@ import {
   readdirSync,
   statSync,
 } from "node:fs";
-import { copyFile, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { copyFile, lstat, mkdir, mkdtemp, readFile, readlink, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { basename, delimiter, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
@@ -530,6 +530,8 @@ export async function publishInjectedApk(params: {
         `apksigner verify failed: ${(verify.stderr || verify.stdout).trim()}`
       );
     }
+    // Paths may have changed while external tools were running. Recheck at publication.
+    await assertDestinationIsNotHost(outApk, hostApk);
     // The only write to the output path: atomic within one directory.
     await rename(workApk, outApk);
   } finally {
@@ -537,14 +539,78 @@ export async function publishInjectedApk(params: {
   }
 }
 
-/** True when both paths name the same file (through symlinks and case). */
-async function sameFile(a: string, b: string): Promise<boolean> {
+async function apkPathProbe<T>(path: string, probe: () => Promise<T>): Promise<T | undefined> {
   try {
-    const [first, second] = await Promise.all([stat(a), stat(b)]);
-    return first.dev === second.dev && first.ino === second.ino;
-  } catch {
-    return false;
+    return await probe();
+  } catch (error) {
+    // A missing path can be normal; an uninspectable path is not safe to publish to.
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw apkIdentityError(path, (error as Error).message);
   }
+}
+
+function apkIdentityError(path: string, reason: string): AndroidRunError {
+  return new AndroidRunError("TJ_ERR_RUN_OUTPUT_COLLISION", `cannot verify APK file identity for ${path}: ${reason}`);
+}
+
+/** Follow symlinks component by component, even when their targets are missing. */
+async function resolveApkPath(path: string): Promise<string> {
+  const split = (value: string) => value.split(sep === "\\" ? /[\\/]+/ : /\/+/).filter(Boolean);
+  let current = parse(path).root;
+  let pending = split(path.slice(current.length));
+  let followed = 0;
+  while (pending.length) {
+    const part = pending.shift()!;
+    if (part === ".") continue;
+    if (part === "..") {
+      current = dirname(current);
+      continue;
+    }
+    const next = join(current, part);
+    const info = await apkPathProbe(next, () => lstat(next));
+    if (!info?.isSymbolicLink()) {
+      current = next;
+      continue;
+    }
+    if (++followed > 40) throw apkIdentityError(path, "too many symbolic links");
+    const target = await apkPathProbe(next, () => readlink(next));
+    if (target === undefined) throw apkIdentityError(path, `symlink disappeared: ${next}`);
+    const root = isAbsolute(target) ? parse(target).root : "";
+    if (root) current = root;
+    // Interpret target components before '..'; a preceding symlink can change its meaning.
+    pending = [...split(target.slice(root.length)), ...pending];
+  }
+  return current;
+}
+
+/** The host APK is read-only, including aliases to its not-yet-built path. */
+async function assertDestinationIsNotHost(
+  destination: string,
+  hostApk: string,
+  { allowMissingHost = false } = {}
+): Promise<void> {
+  if (destination !== hostApk) {
+    const [out, host] = await Promise.all([
+      apkPathProbe(destination, () => stat(destination, { bigint: true })),
+      apkPathProbe(hostApk, () => stat(hostApk, { bigint: true })),
+    ]);
+    if (out && host) {
+      if (out.dev !== host.dev || out.ino !== host.ino) return;
+    } else {
+      const [outPath, hostPath] = await Promise.all([resolveApkPath(destination), resolveApkPath(hostApk)]);
+      // When neither stat can prove identity, compare the resolved names.
+      if (outPath !== hostPath) {
+        if (!host && !allowMissingHost) {
+          throw new AndroidRunError("TJ_ERR_RUN_HOST_APK", `host APK not found: ${hostApk}`);
+        }
+        return;
+      }
+    }
+  }
+  throw new AndroidRunError(
+    "TJ_ERR_RUN_OUTPUT_COLLISION",
+    `destination ${destination} is the input host APK; the host artifact is read-only`
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -845,48 +911,81 @@ async function bundleEntry(params: {
   readonly entryPath: string;
   readonly wrapper: string;
   readonly bundlePath: string;
+  readonly hostPath?: string;
+  readonly allowMissingHost: boolean;
   readonly log: (line: string) => void;
 }): Promise<{ bundleSha256: string; sceneBytes: number }> {
-  const { run, projectRoot, entryPath, wrapper, bundlePath, log } = params;
-  await writeFile(wrapper, hostWrapperSource(entryPath.replace(/\\/g, "/")));
-  const build = await exec(
-    run,
-    process.execPath,
-    [
-      "build",
-      wrapper,
-      "--target",
-      "browser",
-      "--format",
-      "esm",
-      // The authored module is TSX compiled through the TenunJS JSX
-      // runtime. Pass the transform explicitly so an external project
-      // never needs a hand-written tsconfig jsxImportSource.
-      "--jsx-runtime",
-      "automatic",
-      "--jsx-import-source",
-      "@tenunjs/jsx-runtime",
-      "--outfile",
-      bundlePath,
-    ],
-    { cwd: projectRoot, timeoutMs: 120_000, env: { ...process.env, NODE_ENV: "production" } },
-    { code: "TJ_ERR_RUN_BUNDLE", what: "the bundle build could not run" }
-  );
-  if (build.code !== 0) {
-    throw new AndroidRunError("TJ_ERR_RUN_BUNDLE", `bundle build failed:\n${(build.stderr || build.stdout).trim()}`);
+  const { run, projectRoot, entryPath, wrapper, bundlePath, hostPath, allowMissingHost, log } = params;
+  const checkDestinations = async (destinationDir: string) => {
+    if (!hostPath) return;
+    await assertDestinationIsNotHost(join(destinationDir, basename(wrapper)), hostPath, { allowMissingHost });
+    await assertDestinationIsNotHost(join(destinationDir, basename(bundlePath)), hostPath, { allowMissingHost });
+  };
+  await checkDestinations(dirname(bundlePath));
+  // Stage both writes privately on the destination filesystem. Rename
+  // replaces a leaf symlink without following it.
+  await mkdir(dirname(bundlePath), { recursive: true });
+  const outDir = await realpath(dirname(bundlePath));
+  const staging = await mkdtemp(join(outDir, ".tenun-bundle-"));
+  const stagedWrapper = join(staging, basename(wrapper));
+  const stagedBundle = join(staging, basename(bundlePath));
+  try {
+    await writeFile(stagedWrapper, hostWrapperSource(entryPath.replace(/\\/g, "/")), { flag: "wx" });
+    const build = await exec(
+      run,
+      process.execPath,
+      [
+        "build",
+        stagedWrapper,
+        "--target",
+        "browser",
+        "--format",
+        "esm",
+        // Explicit JSX transform: an external project needs no tsconfig jsxImportSource.
+        "--jsx-runtime",
+        "automatic",
+        "--jsx-import-source",
+        "@tenunjs/jsx-runtime",
+        "--outfile",
+        stagedBundle,
+      ],
+      { cwd: projectRoot, timeoutMs: 120_000, env: { ...process.env, NODE_ENV: "production" } },
+      { code: "TJ_ERR_RUN_BUNDLE", what: "the bundle build could not run" }
+    );
+    if (build.code !== 0) {
+      throw new AndroidRunError("TJ_ERR_RUN_BUNDLE", `bundle build failed:\n${(build.stderr || build.stdout).trim()}`);
+    }
+    const built = await readFile(stagedBundle, "utf8");
+    // Remove the random directory from Bun's wrapper source label for reproducible bytes.
+    let code = built.replace(/^\/\/ .+$/gm, (line) =>
+      line.endsWith(`/${basename(staging)}/${basename(wrapper)}`)
+        ? line.replace(`/${basename(staging)}/`, "/")
+        : line
+    );
+    if (/^\s*(import|export)\s/m.test(code)) {
+      // Defensive: JS_Eval(GLOBAL) rejects module syntax outright.
+      code = `(function(){\n${code}\n})();`;
+    }
+    const sceneBytes = smokeRunBundle(code);
+    const bundleBytes = Buffer.from(code);
+    const readyBundle = code === built ? stagedBundle : join(staging, "bundle.ready");
+    if (readyBundle !== stagedBundle) await writeFile(readyBundle, bundleBytes, { flag: "wx" });
+    // A host or alias may have appeared during the build.
+    if (await realpath(dirname(bundlePath)) !== outDir) {
+      throw apkIdentityError(bundlePath, "output directory changed during the bundle build");
+    }
+    await checkDestinations(outDir);
+    await rename(stagedWrapper, join(outDir, basename(wrapper)));
+    const finalBundle = join(outDir, basename(bundlePath));
+    if (hostPath) await assertDestinationIsNotHost(finalBundle, hostPath, { allowMissingHost });
+    await rename(readyBundle, finalBundle);
+    const bundleSha256 = sha256(bundleBytes);
+    log(`entry:  ${entryPath}`);
+    log(`bundle: ${bundlePath} (${bundleBytes.length} bytes, sha256:${bundleSha256}, scene ${sceneBytes} bytes, jsx: production)`);
+    return { bundleSha256, sceneBytes };
+  } finally {
+    await rm(staging, { recursive: true, force: true });
   }
-  let code = await readFile(bundlePath, "utf8");
-  if (/^\s*(import|export)\s/m.test(code)) {
-    // Defensive: JS_Eval(GLOBAL) rejects module syntax outright.
-    code = `(function(){\n${code}\n})();`;
-    await writeFile(bundlePath, code);
-  }
-  const sceneBytes = smokeRunBundle(code);
-  const bundleBytes = await readFile(bundlePath);
-  const bundleSha256 = sha256(bundleBytes);
-  log(`entry:  ${entryPath}`);
-  log(`bundle: ${bundlePath} (${bundleBytes.length} bytes, sha256:${bundleSha256}, scene ${sceneBytes} bytes, jsx: production)`);
-  return { bundleSha256, sceneBytes };
 }
 
 /**
@@ -934,6 +1033,7 @@ export async function runAndroid(options: AndroidRunOptions): Promise<AndroidRun
   const outDir = join(projectRoot, "dist", "android");
   const bundlePath = join(outDir, HOST_ASSET_NAME);
   const outApk = resolve(options.outApk ?? join(outDir, "app-debug.apk"));
+  const hostPath = hostApkOption ?? (hostProject ? join(hostProject, HOST_APK_RELATIVE) : undefined);
 
   // ---- 2. preflight: everything that can fail, before anything is slow ----
   const tools: RunTools = {
@@ -956,13 +1056,7 @@ export async function runAndroid(options: AndroidRunOptions): Promise<AndroidRun
       throw new AndroidRunError("TJ_ERR_RUN_SIGNER", `debug keystore not found: ${keystore} (pass --keystore)`);
     }
     // The host APK is read-only; refuse before it could be built or copied.
-    const hostPath = hostApkOption ?? join(hostProject!, HOST_APK_RELATIVE);
-    if (await sameFile(outApk, hostPath)) {
-      throw new AndroidRunError(
-        "TJ_ERR_RUN_OUTPUT_COLLISION",
-        `output APK ${outApk} is the input host APK; the host artifact is read-only`
-      );
-    }
+    await assertDestinationIsNotHost(outApk, hostPath!, { allowMissingHost: hostProject !== undefined });
     if (hostProject && !toolLocation(join(hostProject, "gradlew"))) {
       const wrapper = join(hostProject, "gradlew");
       const remedy = existsSync(wrapper) ? "it is not executable (run: chmod +x gradlew)" : "not found";
@@ -984,18 +1078,17 @@ export async function runAndroid(options: AndroidRunOptions): Promise<AndroidRun
   }
 
   // ---- 3. bundle ------------------------------------------------------------
-  // The wrapper lives INSIDE the project so `@tenunjs/*` resolves through
-  // the project's own node_modules (the author's install), never through the
-  // CLI's location. A STABLE path keeps the bundle bytes reproducible across
-  // runs — a random temp directory would leak into Bun's emitted comments.
+  // The wrapper stays inside the project so `@tenunjs/*` resolves through
+  // the project's own node_modules, never through the CLI's location.
   const wrapper = join(outDir, "tenun-entry.generated.ts");
-  await mkdir(outDir, { recursive: true });
   const { bundleSha256, sceneBytes } = await bundleEntry({
     run,
     projectRoot,
     entryPath,
     wrapper,
     bundlePath,
+    hostPath,
+    allowMissingHost: bundleOnly || hostProject !== undefined,
     log,
   });
 
@@ -1012,9 +1105,8 @@ export async function runAndroid(options: AndroidRunOptions): Promise<AndroidRun
 
   // ---- 4. host APK ----------------------------------------------------------
   const hostApk = hostProject ? await buildHostApk(hostProject, log, run) : hostApkOption!;
-  if (!existsSync(hostApk)) {
-    throw new AndroidRunError("TJ_ERR_RUN_HOST_APK", `host APK not found: ${hostApk}`);
-  }
+  // The build may have created the file an --out-apk alias points at.
+  await assertDestinationIsNotHost(outApk, hostApk);
   const identity = await readApkIdentity(run, tools.aapt2, hostApk);
   if (!identity.packageId.includes("tenun")) {
     throw new AndroidRunError(

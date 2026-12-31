@@ -512,6 +512,141 @@ describe("tenun run android — the device stages, scripted", () => {
     }
   }, 120_000);
 
+  for (const filename of ["tenun-entry.generated.ts", HOST_ASSET_NAME]) {
+    test(`${filename} cannot alias the host APK`, async () => {
+      const fixture = await deviceFixture();
+      const { root, cleanup } = await makeProject();
+      try {
+        const outDir = join(root, "dist", "android");
+        await mkdir(outDir, { recursive: true });
+        const alias = join(outDir, filename);
+        await symlink(fixture.hostApk, alias);
+        const device = fakeDevice(fixture.tools);
+        await expect(runAndroid(optionsFor(root, fixture, device.runner))).rejects.toMatchObject({
+          code: "TJ_ERR_RUN_OUTPUT_COLLISION",
+          message: expect.stringContaining(alias),
+        });
+        expect(await readFile(fixture.hostApk, "utf8")).toBe("host-bytes");
+        expect(await readdir(outDir)).toEqual([filename]);
+        expect(device.trace()).not.toContain("bun build");
+      } finally {
+        await cleanup();
+        await fixture.cleanup();
+      }
+    }, 120_000);
+  }
+
+  for (const filename of ["tenun-entry.generated.ts", HOST_ASSET_NAME]) {
+    test(`${filename} cannot alias a host APK that has not been built`, async () => {
+      const fixture = await deviceFixture();
+      const { root, cleanup } = await makeProject();
+      try {
+        const hostProject = join(root, "embedder");
+        const hostDir = join(hostProject, "app", "build", "outputs", "apk", "debug");
+        await mkdir(hostDir, { recursive: true });
+        const gradlew = join(hostProject, "gradlew");
+        await writeFile(gradlew, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+        const outDir = join(root, "dist", "android");
+        await mkdir(outDir, { recursive: true });
+        const alias = join(outDir, filename);
+        await symlink(hostDir, join(root, "host-output"));
+        await symlink("../../host-output/app-debug.apk", alias);
+
+        const device = fakeDevice(fixture.tools);
+        const error = await runAndroid({ ...optionsFor(root, fixture, device.runner), hostApk: undefined, hostProject })
+          .catch((cause: unknown) => cause);
+        expect(await readdir(hostDir)).toEqual([]);
+        expect(error).toMatchObject({ code: "TJ_ERR_RUN_OUTPUT_COLLISION", message: expect.stringContaining(alias) });
+        expect(await readdir(outDir)).toEqual([filename]);
+        expect(device.trace()).not.toContain("bun build");
+      } finally {
+        await cleanup();
+        await fixture.cleanup();
+      }
+    }, 120_000);
+  }
+
+  test("a host and bundle alias that appear as Bun starts cannot redirect generated writes", async () => {
+    const fixture = await deviceFixture();
+    const { root, cleanup } = await makeProject();
+    try {
+      const hostProject = join(root, "embedder");
+      const hostDir = join(hostProject, "app", "build", "outputs", "apk", "debug");
+      const hostApk = join(hostDir, "app-debug.apk");
+      await mkdir(hostDir, { recursive: true });
+      const gradlew = join(hostProject, "gradlew");
+      await writeFile(gradlew, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      const outDir = join(root, "dist", "android");
+      const bundlePath = join(outDir, HOST_ASSET_NAME);
+      const device = fakeDevice(fixture.tools);
+      const runner: Runner = {
+        async run(command, args, options) {
+          if (command === process.execPath) {
+            await writeFile(hostApk, "new-host-bytes");
+            await symlink(hostApk, bundlePath);
+          }
+          return device.runner.run(command, args, options);
+        },
+      };
+      const error = await runAndroid({ ...optionsFor(root, fixture, runner), hostApk: undefined, hostProject })
+        .catch((cause: unknown) => cause);
+      expect(await readFile(hostApk, "utf8")).toBe("new-host-bytes");
+      expect(error).toMatchObject({ code: "TJ_ERR_RUN_OUTPUT_COLLISION", message: expect.stringContaining(HOST_ASSET_NAME) });
+      expect(device.trace()).toEqual(["adb get-state", "bun build"]);
+      expect(await scratchLeft(outDir)).toEqual([]);
+    } finally {
+      await cleanup();
+      await fixture.cleanup();
+    }
+  }, 120_000);
+
+  test("preflight fails closed when the output file identity cannot be checked", async () => {
+    const fixture = await deviceFixture();
+    const { root, cleanup } = await makeProject();
+    try {
+      const outApk = join(root, "loop.apk");
+      await symlink(outApk, outApk);
+      const device = fakeDevice(fixture.tools);
+      await expect(runAndroid({ ...optionsFor(root, fixture, device.runner), outApk })).rejects.toMatchObject({
+        code: "TJ_ERR_RUN_OUTPUT_COLLISION",
+        message: expect.stringContaining("cannot verify APK file identity"),
+      });
+      expect(device.calls).toEqual([]);
+    } finally {
+      await cleanup();
+      await fixture.cleanup();
+    }
+  }, 120_000);
+
+  test("the publish step refuses a host alias that appears after the post-build check", async () => {
+    const fixture = await deviceFixture();
+    const { root, cleanup } = await makeProject();
+    try {
+      const hostApk = join(root, "host-link.apk");
+      const outApk = join(root, "output.apk");
+      await symlink(fixture.hostApk, hostApk);
+      await writeFile(outApk, "other-host-bytes");
+      const device = fakeDevice(fixture.tools, async (call) => {
+        if (call.command === fixture.tools.apksigner && call.args[0] === "verify") {
+          await rm(hostApk);
+          await symlink(outApk, hostApk);
+        }
+        return undefined;
+      });
+      await expect(runAndroid({ ...optionsFor(root, fixture, device.runner), hostApk, outApk })).rejects.toMatchObject({
+        code: "TJ_ERR_RUN_OUTPUT_COLLISION",
+      });
+      expect(device.trace()).toContain("apksigner verify");
+      expect(device.trace()).not.toContain("adb install -r -t");
+      expect(await readFile(outApk, "utf8")).toBe("other-host-bytes");
+      expect(await readFile(fixture.hostApk, "utf8")).toBe("host-bytes");
+      expect(await readdir(root)).not.toContainEqual(expect.stringMatching(/^\.tenun-run-/));
+    } finally {
+      await cleanup();
+      await fixture.cleanup();
+    }
+  }, 120_000);
+
   test("a missing keystore or tool fails in preflight, before any command runs", async () => {
     const fixture = await deviceFixture();
     const { root, cleanup } = await makeProject();
@@ -594,6 +729,72 @@ describe("tenun run android — the device stages, scripted", () => {
         message: expect.stringContaining("chmod +x gradlew"),
       });
       expect(device.calls.length).toBe(before);
+    } finally {
+      if (previousSdk === undefined) delete process.env.ANDROID_HOME;
+      else process.env.ANDROID_HOME = previousSdk;
+      await cleanup();
+      await fixture.cleanup();
+    }
+  }, 120_000);
+
+  test("--out-apk aimed at a host output that does not exist yet is refused before anything runs", async () => {
+    const fixture = await deviceFixture();
+    const { root, cleanup } = await makeProject();
+    const previousSdk = process.env.ANDROID_HOME;
+    process.env.ANDROID_HOME ??= tmpdir();
+    try {
+      const embedder = join(root, "embedders", "android");
+      const builtHost = join(embedder, "app", "build", "outputs", "apk", "debug", "app-debug.apk");
+      // A first build: the Gradle output does not exist yet, so file identity cannot see it.
+      await mkdir(embedder, { recursive: true });
+      const gradlew = join(embedder, "gradlew");
+      await writeFile(gradlew, "#!/bin/sh\nexit 0\n");
+      await chmod(gradlew, 0o755);
+
+      const device = fakeDevice(fixture.tools);
+      const options = { ...optionsFor(root, fixture, device.runner), hostApk: undefined, hostProject: embedder };
+      await expect(runAndroid({ ...options, outApk: builtHost })).rejects.toMatchObject({
+        code: "TJ_ERR_RUN_OUTPUT_COLLISION",
+        message: expect.stringContaining("read-only"),
+      });
+      expect(device.calls).toEqual([]);
+    } finally {
+      if (previousSdk === undefined) delete process.env.ANDROID_HOME;
+      else process.env.ANDROID_HOME = previousSdk;
+      await cleanup();
+      await fixture.cleanup();
+    }
+  }, 120_000);
+
+  test("an --out-apk alias created by Gradle is refused after the build", async () => {
+    const fixture = await deviceFixture();
+    const { root, cleanup } = await makeProject();
+    const previousSdk = process.env.ANDROID_HOME;
+    process.env.ANDROID_HOME ??= tmpdir();
+    try {
+      const embedder = join(root, "embedders", "android");
+      const outputDir = join(embedder, "app", "build", "outputs", "apk", "debug");
+      const builtHost = join(outputDir, "app-debug.apk");
+      await mkdir(embedder, { recursive: true });
+      const gradlew = join(embedder, "gradlew");
+      await writeFile(gradlew, "#!/bin/sh\nexit 0\n");
+      await chmod(gradlew, 0o755);
+      const aliasDir = join(root, "host-output-alias");
+      const device = fakeDevice(fixture.tools, async (call) => {
+        if (call.command !== gradlew) return undefined;
+        await mkdir(outputDir, { recursive: true });
+        await writeFile(builtHost, "host-bytes");
+        await symlink(outputDir, aliasDir);
+        return { ...OK, stdout: "", stderr: "" };
+      });
+      const options = { ...optionsFor(root, fixture, device.runner), hostApk: undefined, hostProject: embedder };
+      await expect(runAndroid({ ...options, outApk: join(aliasDir, "app-debug.apk") })).rejects.toMatchObject({
+        code: "TJ_ERR_RUN_OUTPUT_COLLISION",
+      });
+      // The build had to run before the alias could be recognised; nothing was published.
+      expect(device.calls.filter((call) => call.command === gradlew)).toHaveLength(1);
+      expect(device.trace().some((entry) => entry.startsWith("adb install"))).toBe(false);
+      expect(await readFile(builtHost, "utf8")).toBe("host-bytes");
     } finally {
       if (previousSdk === undefined) delete process.env.ANDROID_HOME;
       else process.env.ANDROID_HOME = previousSdk;
