@@ -217,16 +217,79 @@ describe("ApplicationRuntime — execution contract", () => {
       expect(second.exportState().states.cart).toEqual({ cart: { items: [{ quantity: 0 }] } });
     });
 
+    test("copies cycles and shared references across distinct routes with the same screen name", () => {
+      const runtime = makeRuntime({}, { alias: counterScreen() });
+      const items: unknown[] = [];
+      const state = { count: 0, items };
+      items.push(state, items);
+      runtime.restore({ states: { counter: state, alias: state }, stateSchema: APPLICATION_STATE_SCHEMA });
+
+      const snapshot = runtime.exportState();
+      const copied = snapshot.states.counter as typeof state;
+      expect(copied).not.toBe(state);
+      expect(copied.items).not.toBe(items);
+      expect(copied.items[0]).toBe(copied);
+      expect(copied.items[1]).toBe(copied.items);
+      expect(snapshot.states.alias).toBe(copied);
+      runtime.pushTo("alias", "increment");
+      expect((runtime.exportState().states.counter as typeof state).count).toBe(1);
+      expect(copied.count).toBe(0);
+    });
+
+    test("copies retain the extensibility of frozen and non-extensible data", () => {
+      const runtime = makeRuntime();
+      const state = { count: 0, frozen: Object.freeze([1]), fixed: Object.preventExtensions({ value: 1 }) };
+      runtime.restore({ states: { counter: state }, stateSchema: APPLICATION_STATE_SCHEMA });
+      const exported = runtime.exportState().states.counter as typeof state;
+      expect(exported.frozen).not.toBe(state.frozen);
+      expect(Object.isFrozen(exported.frozen)).toBe(true);
+      expect(exported.fixed).not.toBe(state.fixed);
+      expect(Object.isExtensible(exported.fixed)).toBe(false);
+      expect(Object.isSealed(exported.fixed)).toBe(false);
+    });
+
+    test("round-trips an own route named __proto__ through JSON", () => {
+      const runtime = makeRuntime({ initial: "__proto__" }, { ["__proto__"]: counterScreen() });
+      runtime.push("increment");
+      const snapshot = runtime.exportState();
+      expect(Object.keys(snapshot.states)).toEqual(["__proto__"]);
+      expect(Object.getPrototypeOf(snapshot.states)).toBe(Object.prototype);
+
+      const target = makeRuntime({}, { ["__proto__"]: counterScreen() });
+      target.restore(JSON.parse(JSON.stringify(snapshot)));
+      expect(target.route()).toBe("__proto__");
+      expect(JSON.stringify(target.render().scene)).toContain("count 1");
+    });
+
+    test("a schema-only or empty-state restore keeps mounted sessions", () => {
+      const runtime = makeRuntime();
+      runtime.push("increment");
+      runtime.navigate("other");
+      runtime.push("poke");
+      runtime.restore({ stateSchema: APPLICATION_STATE_SCHEMA });
+      expect(runtime.route()).toBe("other");
+      runtime.restore({ route: "counter", states: {}, stateSchema: APPLICATION_STATE_SCHEMA });
+      expect(runtime.route()).toBe("counter");
+      expect(runtime.exportState().states).toEqual({ counter: { count: 1 }, other: { value: "poked" } });
+    });
+
     test("optional data and host JSON encoding retain their existing behavior", () => {
       const runtime = makeRuntime();
       const custom = { toJSON() { return this === custom ? "custom" : "unexpected receiver"; } };
       const accessor = { get value() { return this === accessor ? "accessor" : "unexpected receiver"; } };
-      const state = { count: 0, optional: undefined, items: [undefined, , null], date: new Date(0), custom, accessor };
+      class CustomState {}
+      const state = {
+        count: 0, optional: undefined, items: [undefined, , null], date: new Date(0), custom, accessor,
+        map: new Map([["value", 1]]), set: new Set([1]), instance: new CustomState(),
+      };
       runtime.restore({ states: { counter: state }, stateSchema: APPLICATION_STATE_SCHEMA });
       const exported = runtime.exportState().states.counter as typeof state;
       expect(Object.prototype.hasOwnProperty.call(exported, "optional")).toBe(true);
       expect(0 in exported.items).toBe(true);
       expect(1 in exported.items).toBe(false);
+      for (const key of ["date", "custom", "accessor", "map", "set", "instance"] as const) {
+        expect(exported[key]).toBe(state[key]);
+      }
 
       const handoff = installHostHandoff({ app: runtime });
       expect(handoff.dispatch("__TENUN_EXPORT", "")).toBe(JSON.stringify({
@@ -234,7 +297,7 @@ describe("ApplicationRuntime — execution contract", () => {
         states: {
           counter: {
             count: 0, items: [null, null, null], date: "1970-01-01T00:00:00.000Z", custom: "custom",
-            accessor: { value: "accessor" },
+            accessor: { value: "accessor" }, map: {}, set: {}, instance: {},
           },
         },
         stateSchema: APPLICATION_STATE_SCHEMA,
@@ -615,6 +678,42 @@ describe("ApplicationRuntime — fail-closed contract", () => {
     expect((runtime.exportState().states.counter as CounterState).count).toBe(41);
   });
 
+  test("restore only recognizes own registry entries as screens", () => {
+    const runtime = makeRuntime();
+    const id = firstTapId(runtime);
+    const stateSchema = APPLICATION_STATE_SCHEMA;
+    const inheritedState = { states: { constructor: {} }, stateSchema };
+    const inheritedRoute = { route: "toString", states: {}, stateSchema };
+    for (const snapshot of [inheritedState, inheritedRoute]) {
+      expect(() => runtime.restore(snapshot)).toThrow(ApplicationRuntimeError);
+      expect(() => runtime.restore(snapshot)).toThrow(/unknown screen|not a registered screen/);
+    }
+    runtime.dispatch("TAP", { id });
+    runtime.restore({ ...inheritedState, route: inheritedRoute.route }, { ignoreUnknownScreens: true });
+    expect(runtime.route()).toBe("counter");
+    expect(runtime.exportState().states).toEqual({ counter: { count: 1 } });
+  });
+
+  test.each(["copy", "mount"] as const)("restore is atomic when a %s throws on the first or last screen", (phase) => {
+    const fail = () => { throw new Error(`cannot ${phase}`); };
+    const other = otherScreen();
+    const brokenScreen = phase === "mount" ? { ...other, get actions() { return fail(); } } : other;
+    const otherState = phase === "copy" ? new Proxy({ value: "new" }, { ownKeys: fail }) : { value: "new" };
+
+    for (const states of [
+      { other: otherState, counter: { count: 99 } },
+      { counter: { count: 99 }, other: otherState },
+    ]) {
+      const runtime = makeRuntime({}, { other: brokenScreen });
+      const id = firstTapId(runtime);
+      expect(() => runtime.restore({ route: "other", states, stateSchema: APPLICATION_STATE_SCHEMA })).toThrow(`cannot ${phase}`);
+      expect(runtime.route()).toBe("counter");
+      expect(runtime.exportState().states).toEqual({ counter: { count: 0 } });
+      runtime.dispatch("TAP", { id });
+      expect(runtime.exportState().states.counter).toEqual({ count: 1 });
+    }
+  });
+
   test("restore leaves existing sessions and taps intact if a later state cannot be read", () => {
     const runtime = makeRuntime();
     const id = firstTapId(runtime);
@@ -965,6 +1064,29 @@ describe("ApplicationRuntime — controller load hook (TN-153)", () => {
     expect(failures[0]!.screen).toBe("loady");
     expect(failures[0]!.action).toBe("load");
     expect((failures[0]!.error as Error).message).toBe("load-boom");
+  });
+
+  test("an explicit undefined state restores without running fresh-mount hooks", () => {
+    const events: string[] = [];
+    const stateScreen = defineScreen({
+      controller: defineController({
+        initialState: () => { events.push("initialState"); return undefined; },
+        load: () => { events.push("load"); },
+        actions: {},
+      }),
+      view: () => jsx(Text, { children: "empty" }) as never,
+    });
+    const source = makeRuntime({}, { empty: stateScreen });
+    source.navigate("empty");
+    const snapshot = source.exportState();
+    expect(Object.keys(snapshot.states)).toContain("empty");
+    expect(events).toEqual(["initialState", "load"]);
+
+    const target = makeRuntime({}, { empty: stateScreen });
+    target.restore(snapshot);
+    expect(target.route()).toBe("empty");
+    expect(target.exportState().states.empty).toBeUndefined();
+    expect(events).toEqual(["initialState", "load"]);
   });
 
   test("a restore remount does not re-run load — the snapshot is authoritative", async () => {

@@ -186,7 +186,8 @@ function copySnapshotData(value: unknown, copies: WeakMap<object, object>): unkn
     const property = properties[key];
     property.value = copySnapshotData(property.value, copies);
   }
-  return Object.defineProperties(copy, properties);
+  Object.defineProperties(copy, properties);
+  return Object.isExtensible(value) ? copy : Object.preventExtensions(copy);
 }
 
 interface Session {
@@ -843,9 +844,10 @@ export class ApplicationRuntime {
 
   exportState(): ApplicationSnapshot {
     this.assertLive();
-    const states: Record<string, unknown> = {};
     const copies = new WeakMap<object, object>();
-    for (const [name, session] of this.sessions) states[name] = copySnapshotData(session.state, copies);
+    const states = Object.fromEntries(Array.from(this.sessions, ([name, session]) =>
+      [name, copySnapshotData(session.state, copies)] as const
+    ));
     return { route: this.current, states, stateSchema: APPLICATION_STATE_SCHEMA };
   }
 
@@ -883,7 +885,7 @@ export class ApplicationRuntime {
     const names: string[] = [];
     if (states !== undefined) {
       for (const name of Object.keys(states)) {
-        if (name in this.screens) {
+        if (Object.prototype.hasOwnProperty.call(this.screens, name)) {
           names.push(name);
         } else if (!ignoreUnknown) {
           throw new ApplicationRuntimeError(
@@ -893,7 +895,7 @@ export class ApplicationRuntime {
         }
       }
     }
-    const knownRoute = route !== undefined && route in this.screens;
+    const knownRoute = route !== undefined && Object.prototype.hasOwnProperty.call(this.screens, route);
     if (route !== undefined && !knownRoute && !ignoreUnknown) {
       throw new ApplicationRuntimeError(
         "UNKNOWN_SCREEN",
@@ -905,7 +907,7 @@ export class ApplicationRuntime {
     if (states !== undefined) {
       const copies = new WeakMap<object, object>();
       const pending = names.map((name) => [name, copySnapshotData(states[name], copies)] as const);
-      const replacements = pending.map(([name, state]) => this.mount(name, state));
+      const replacements = pending.map(([name, state]) => this.mount(name, { state }));
       for (const session of replacements) this.sessions.set(session.name, session);
     }
     if (knownRoute) this.current = route;
@@ -962,10 +964,11 @@ export class ApplicationRuntime {
     for (const listener of [...this.staleListeners]) listener();
   }
 
-  private mount(name: string, restoredState?: unknown): Session {
+  private mount(name: string, restored?: { state: unknown }): Session {
     const screen = this.screens[name]!;
     const controller = "controller" in screen ? screen.controller : screen;
-    const state = restoredState !== undefined ? restoredState : controller.initialState();
+    // The presence of a snapshot entry marks a restore, even for undefined state.
+    const state = restored !== undefined ? restored.state : controller.initialState();
     const actions: Record<string, (input?: unknown) => void> = {};
     for (const key of Object.keys(controller.actions)) {
       actions[key] = (input?: unknown) => {
@@ -1010,7 +1013,7 @@ export class ApplicationRuntime {
     // settlement fires onStateInvalidation exactly like an async action,
     // so invalidation-driven hosts repaint when the data lands (the
     // Android host settles it through the native job drain, TN-151).
-    if (restoredState === undefined) {
+    if (restored === undefined) {
       const load = (controller as { load?: (ctx: unknown) => unknown }).load;
       if (typeof load === "function") {
         const loaded = load({
