@@ -410,6 +410,72 @@ class TenunSurfaceViewTest {
     }
 
     @Test
+    fun testLegacyCandidatePreparesWholeSceneBeforeCommit() {
+        // F-LEGACY-SCENE-ATOMICITY: preparation extracts every commit
+        // effect up front — entries in order, last button label, and the
+        // ADD_ENTRY field resets — without touching incumbent state.
+        val candidate = LegacySceneCandidate.prepare(
+            """
+            { "root": { "children": [
+              { "type": "input", "field": "title", "value": "" },
+              { "type": "input", "field": "details", "value": "still typing" },
+              { "type": "listItem", "title": "Buy Milk", "details": "2 Gallons" },
+              { "type": "listItem", "title": "Solo", "details": "" },
+              { "type": "button", "text": "Add" },
+              { "type": "button", "text": "Add Entry" }
+            ] } }
+            """.trimIndent(),
+            titleDisplayText = "Buy Milk",
+            detailsDisplayText = "2 Gallons"
+        )!!
+        assertEquals(listOf("Buy Milk - 2 Gallons", "Solo"), candidate.entries)
+        assertEquals("Add Entry", candidate.buttonLabel)
+        assertTrue(candidate.resetTitle)
+        assertFalse(candidate.resetDetails)
+
+        // No button child retains the incumbent label; an empty scene
+        // value against empty local text resets nothing.
+        val bare = LegacySceneCandidate.prepare(
+            """{ "root": { "children": [
+              { "type": "input", "field": "title", "value": "" }
+            ] } }""",
+            titleDisplayText = "",
+            detailsDisplayText = ""
+        )!!
+        assertEquals(emptyList<String>(), bare.entries)
+        assertNull(bare.buttonLabel)
+        assertFalse(bare.resetTitle)
+        assertFalse(bare.resetDetails)
+    }
+
+    @Test
+    fun testMalformedLegacyCandidatePreparesToNull() {
+        // Every malformed shape must fail preparation (the view then
+        // returns false with the incumbent intact), including a bad
+        // child AFTER valid children that the old path had already
+        // applied before throwing.
+        val malformed = listOf(
+            "not json",
+            """{ "entryCount": 0 }""",
+            """{ "root": { "children": {} } }""",
+            """{ "root": { "children": [ "oops" ] } }""",
+            """{ "root": { "children": [ 42 ] } }""",
+            """{ "root": { "children": [ null ] } }""",
+            """{ "root": { "children": [
+              { "type": "listItem", "title": "Kept?", "details": "" },
+              { "type": "button", "text": "Partial" },
+              [ "nested", "array" ]
+            ] } }"""
+        )
+        for (scene in malformed) {
+            assertNull(
+                "malformed legacy candidate must not prepare: $scene",
+                LegacySceneCandidate.prepare(scene, "local title", "local details")
+            )
+        }
+    }
+
+    @Test
     fun testLegacyTreeStillRoutesToTheNotesPath() {
         // NOT_A_DISPLAY_LIST must stay distinguishable from REJECTED so the
         // legacy notes application keeps its authoritative path.

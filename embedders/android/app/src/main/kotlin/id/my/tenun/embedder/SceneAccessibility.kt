@@ -51,6 +51,26 @@ class SemanticsBridgeState {
 
     fun focusedVirtualId(): Int? = focusedVirtualId
 
+    /**
+     * Owner of the committed semantics, or null for a previous-wire
+     * (ownerless) scene — and when no semantics are committed at all.
+     * Callers that hold a current node can tell the two apart: a live
+     * node with a null owner is ownerless, so its actionable handle is
+     * retired by every accepted replacement (see [wasRebound]).
+     */
+    fun committedOwnerId(): String? = committed?.ownerId
+
+    /**
+     * Whether [node]'s action handle can survive an accepted replacement
+     * commit (the [wasRebound] contract): only a known owner with an
+     * explicit, non-bounds-derived ID proves the control after a commit
+     * is the control before it. Ownerless and `sem@…` handles retire on
+     * every replacement, so a flow that must commit first (focusing a
+     * field) cannot complete against the original handle.
+     */
+    fun hasProvableContinuity(node: SceneSemantics.Node): Boolean =
+        committedOwnerId() != null && !node.id.startsWith("sem@")
+
     /** TalkBack focus request: only a currently-committed node is focusable. */
     fun setAccessibilityFocus(virtualViewId: Int?): Boolean {
         if (virtualViewId == null) {
@@ -173,6 +193,17 @@ interface AccessibilityHost {
      * replacement (selection collapses to the end, no composition).
      * Returns false when the field is read-only, not editable, or the
      * runtime rejects the edit — never a silent partial change.
+     *
+     * Ownerless (previous-wire) scenes — and bounds-derived node IDs —
+     * are the exception to the one-shot flow: without a known owner and
+     * an explicit ID the focus tap's commit retires
+     * the node's handle and nothing on the wire can prove the field
+     * that adopted the session is the one the service targeted, so the
+     * host focuses and returns false WITHOUT applying the text. The
+     * service reacquires the fresh (now focused) node and repeats
+     * ACTION_SET_TEXT, which then rides the live session. This is a
+     * focus-then-reacquire contract, not one-shot compatibility
+     * (ADR-0025 rule 4).
      */
     fun setSemanticText(node: SceneSemantics.Node, text: String): Boolean
 
@@ -232,10 +263,16 @@ class TenunAccessibilityProvider(
         info.isClickable = node.pressTapId != null
         info.isLongClickable = node.longPressTapId != null
         info.isEditable = node.role == "textfield" && !node.readOnly
-        if (info.isEditable) {
+        if (info.isEditable && (state.hasProvableContinuity(node) || node.focused)) {
             // TN-186: services (TalkBack voice entry, Voice Access, braille
             // displays) replace editable text through this action; the host
-            // routes it through the revisioned TEXT_EDIT contract.
+            // routes it through the revisioned TEXT_EDIT contract. An
+            // UNFOCUSED field without provable continuity (ownerless or
+            // bounds-derived ID) does not advertise it: the focus tap
+            // would retire this handle before the text could apply, and
+            // the wire cannot prove continuity across that commit.
+            // ACTION_FOCUS (below) is the truthful first step there; the
+            // reacquired focused node advertises ACTION_SET_TEXT.
             info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_TEXT)
         }
         if (node.liveRegion) info.liveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE

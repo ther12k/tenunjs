@@ -55,6 +55,16 @@ against it.
    bounds-derived IDs identify slots, not targets. Apps must not reuse an
    explicit ID for a different control within one owner. Exact acknowledged
    replays are not replacements. Older hosts can ignore `ownerId`.
+   Accessibility text entry follows the same proof rule: a known-owner
+   explicit-ID field supports one-shot `ACTION_SET_TEXT` (focus tap, then
+   the revisioned edit against the surviving handle), while an ownerless
+   or bounds-derived field does not — its focus commit retires the handle
+   and continuity cannot be proved, so hosts must not advertise
+   `ACTION_SET_TEXT` on the unfocused node, must not apply text across
+   that commit, and instead support focus-then-reacquire: focus via the
+   ordinary tap, report the set-text attempt truthfully as not applied,
+   and let the service repeat it against the reacquired focused node on
+   the live session. Retired handles stay retired in both flows.
 5. **Content-space tagging.** Nodes inside a scroll region carry the
    region id exactly as their taps do; hosts resolve bounds against the
    scroll offset.

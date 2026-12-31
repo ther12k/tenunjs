@@ -213,6 +213,65 @@ class EngineAccessibilitySetTextTest {
     }
 
     @Test
+    fun ownerlessSetTextFocusesThenRequiresReacquire() {
+        // F-LEGACY-A11Y-SETTEXT: the previous wire has no ownerId, so the
+        // focus tap's commit retires the field's handle and continuity
+        // cannot be proved. The contract is focus-then-reacquire, NOT
+        // one-shot: an unfocused ownerless field does not advertise
+        // ACTION_SET_TEXT, a direct attempt focuses without applying the
+        // text and returns false truthfully, and the reacquired focused
+        // node completes the write on the live session. (The versioned
+        // one-shot flow and stale-route rejection stay covered above.)
+        val ownerlessBundle = bundle.replace("ownerId:'editor#'+routeEpoch, ", "")
+        assertTrue("ownerless fixture must actually drop the ownerId", ownerlessBundle != bundle)
+        instrumentation.runOnMainSync {
+            val engine = TenunEngine(ownerlessBundle.toByteArray(Charsets.UTF_8))
+            val view = TenunSurfaceView(instrumentation.targetContext)
+            try {
+                view.engine = engine
+                assertTrue(view.committedSceneForTest().first!!.semantics!!.ownerId == null)
+                val provider = view.accessibilityNodeProvider!!
+                val (stale, info) = findNodeByLabel(provider, "Title")
+                assertTrue(info.isEditable)
+                assertFalse(
+                    "unfocused ownerless field must not advertise one-shot set-text",
+                    info.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT }
+                )
+                assertTrue(info.actionList.any { it.id == AccessibilityNodeInfo.ACTION_FOCUS })
+
+                // Direct attempt (a service that ignores the action list):
+                // focuses via the ordinary tap, applies nothing, false.
+                assertFalse(provider.performAction(stale, AccessibilityNodeInfo.ACTION_SET_TEXT, setTextArguments("legacy")))
+                assertTrue("focus tap adopted the session", descriptorOf(view, "title").focused)
+                assertEquals("text must not cross the focus commit", "", descriptorOf(view, "title").text)
+
+                // The original handle stays retired; it cannot complete
+                // the write late against whatever now holds the session.
+                assertTrue(provider.createAccessibilityNodeInfo(stale) == null)
+                assertFalse(provider.performAction(stale, AccessibilityNodeInfo.ACTION_SET_TEXT, setTextArguments("stale")))
+
+                // Reacquire: the fresh focused node advertises set-text
+                // and the write rides the live session.
+                val (current, currentInfo) = findNodeByLabel(provider, "Title")
+                assertTrue(current != stale)
+                assertTrue(currentInfo.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT })
+                assertTrue(provider.performAction(current, AccessibilityNodeInfo.ACTION_SET_TEXT, setTextArguments("legacy")))
+                assertEquals("legacy", descriptorOf(view, "title").text)
+
+                // Each ownerless commit retires the handle again; a second
+                // write reacquires the same way instead of reusing it.
+                assertFalse(provider.performAction(current, AccessibilityNodeInfo.ACTION_SET_TEXT, setTextArguments("reuse")))
+                val (again, _) = findNodeByLabel(provider, "Title")
+                assertTrue(provider.performAction(again, AccessibilityNodeInfo.ACTION_SET_TEXT, setTextArguments("second")))
+                assertEquals("second", descriptorOf(view, "title").text)
+            } finally {
+                view.engine = null
+                engine.destroy()
+            }
+        }
+    }
+
+    @Test
     fun readOnlyFieldsAndContractViolationsRefuseFailVisibly() {
         instrumentation.runOnMainSync {
             val engine = TenunEngine(bundle.toByteArray(Charsets.UTF_8))

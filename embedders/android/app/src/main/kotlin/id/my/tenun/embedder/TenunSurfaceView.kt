@@ -144,6 +144,72 @@ class SceneHolder(private val beforeReplace: () -> Unit = {}) {
 }
 
 /**
+ * A fully prepared legacy root-tree candidate (JVM-testable, like
+ * [SceneHolder]). Preparation reads EVERY child before the view mutates
+ * anything: a malformed candidate — invalid JSON, no `root.children`
+ * array, or a child that is not an object — prepares to null, and the
+ * caller must return false with the incumbent scene, gesture, editor,
+ * animator, semantics, and entries untouched. Only a prepared candidate
+ * may cross the commit point, after which applying it cannot fail on
+ * candidate data. Field reads keep the legacy `optString` coercion so
+ * existing bundles keep their meaning.
+ */
+class LegacySceneCandidate private constructor(
+    /** Rebuilt notes entries, in child order. */
+    val entries: List<String>,
+    /** Last button child's label, or null to retain the incumbent label. */
+    val buttonLabel: String?,
+    /** The scene cleared the title value against non-empty local text. */
+    val resetTitle: Boolean,
+    /** The scene cleared the details value against non-empty local text. */
+    val resetDetails: Boolean
+) {
+    companion object {
+        fun prepare(
+            sceneJson: String,
+            titleDisplayText: String,
+            detailsDisplayText: String
+        ): LegacySceneCandidate? = try {
+            val children = JSONObject(sceneJson)
+                .optJSONObject("root")?.optJSONArray("children")
+                ?: return null
+            val entries = ArrayList<String>()
+            var buttonLabel: String? = null
+            var resetTitle = false
+            var resetDetails = false
+            for (i in 0 until children.length()) {
+                // getJSONObject throws on a non-object child: that is the
+                // malformed-candidate signal, raised here during
+                // preparation instead of after incumbent state was cleared.
+                val node = children.getJSONObject(i)
+                when (node.optString("type")) {
+                    "input" -> {
+                        val value = node.optString("value")
+                        // The JS application clears its state only in
+                        // ADD_ENTRY, so an empty scene value against
+                        // non-empty local text means the entry was just
+                        // committed: clear the editing field at commit.
+                        when (node.optString("field")) {
+                            "title" -> if (value.isEmpty() && titleDisplayText.isNotEmpty()) resetTitle = true
+                            "details" -> if (value.isEmpty() && detailsDisplayText.isNotEmpty()) resetDetails = true
+                        }
+                    }
+                    "listItem" -> {
+                        val title = node.optString("title")
+                        val details = node.optString("details")
+                        entries.add(if (details.isNotEmpty()) "$title - $details" else title)
+                    }
+                    "button" -> buttonLabel = node.optString("text")
+                }
+            }
+            LegacySceneCandidate(entries, buttonLabel, resetTitle, resetDetails)
+        } catch (e: Exception) {
+            null
+        }
+    }
+}
+
+/**
  * TenunSurfaceView renders the TenunJS UI scene onto an Android SurfaceView,
  * dispatches touch events to native button actions, and bridges Android IME (InputConnection).
  */
@@ -832,49 +898,27 @@ class TenunSurfaceView @JvmOverloads constructor(
             }
             SceneHolder.Outcome.NOT_A_DISPLAY_LIST -> Unit
         }
-        try {
-            val root = JSONObject(sceneJson)
-            val children = root.optJSONObject("root")?.optJSONArray("children") ?: return false
-            if (sceneHolder.current != null || sceneHolder.hasRejection) {
-                cancelTouchGesture()
-                endDisplayTextInput(notifyRuntime = false)
-            }
-            clearRouteTransition()
-            sceneHolder.clear()
-            onSemanticsCommitted(null)
-            entries.clear()
-            for (i in 0 until children.length()) {
-                val node = children.getJSONObject(i)
-                when (node.optString("type")) {
-                    "input" -> {
-                        val f = node.optString("field")
-                        val v = node.optString("value")
-                        // The JS application clears its state only in
-                        // ADD_ENTRY, so an empty scene value against
-                        // non-empty local text means the entry was just
-                        // committed: clear the editing field.
-                        if (f == "title" && v.isEmpty() && titleField.displayText.isNotEmpty()) {
-                            titleField.reset()
-                        }
-                        if (f == "details" && v.isEmpty() && detailsField.displayText.isNotEmpty()) {
-                            detailsField.reset()
-                        }
-                    }
-                    "listItem" -> {
-                        val t = node.optString("title")
-                        val d = node.optString("details")
-                        val itemText = if (d.isNotEmpty()) "$t - $d" else t
-                        entries.add(itemText)
-                    }
-                    "button" -> {
-                        buttonLabel = node.optString("text")
-                    }
-                }
-            }
-            redrawIfAwaitingSettledPaint()
-        } catch (e: Exception) {
-            // Ignored, preserve local state
+        // Prepare and validate the WHOLE legacy candidate before any
+        // holder, painter, input, semantics, or entries mutation: a
+        // malformed legacy child must fail false with the incumbent
+        // display-list (or legacy) scene intact, never empty it and
+        // report success (F-LEGACY-SCENE-ATOMICITY).
+        val candidate = LegacySceneCandidate.prepare(
+            sceneJson, titleField.displayText, detailsField.displayText
+        ) ?: return false
+        if (sceneHolder.current != null || sceneHolder.hasRejection) {
+            cancelTouchGesture()
+            endDisplayTextInput(notifyRuntime = false)
         }
+        clearRouteTransition()
+        sceneHolder.clear()
+        onSemanticsCommitted(null)
+        entries.clear()
+        entries.addAll(candidate.entries)
+        if (candidate.resetTitle) titleField.reset()
+        if (candidate.resetDetails) detailsField.reset()
+        candidate.buttonLabel?.let { buttonLabel = it }
+        redrawIfAwaitingSettledPaint()
         return true
     }
 
@@ -1463,14 +1507,30 @@ class TenunSurfaceView @JvmOverloads constructor(
         }
 
         override fun setSemanticText(node: SceneSemantics.Node, text: String): Boolean {
-            if (transitionBlocksInput() || sceneFor(node) == null ||
+            val scene = sceneFor(node)
+            if (transitionBlocksInput() || scene == null ||
                 node.role != "textfield" || node.readOnly || node.disabled
             ) return false
             val owner = displaySceneEngine() ?: return false
             val virtualId = semanticsBridgeState.virtualIdFor(node.id) ?: return false
             // Focus via the ordinary tap, then require the same semantic
             // control and engine to have adopted the editing session.
-            if (textInputSession.current?.id != node.id && !dispatchSemanticAction(node, "tap")) return false
+            if (textInputSession.current?.id != node.id) {
+                // Capture before the tap commits a replacement scene.
+                val provableContinuity = semanticsBridgeState.hasProvableContinuity(node)
+                if (!dispatchSemanticAction(node, "tap")) return false
+                if (!provableContinuity) {
+                    // Ownerless / bounds-derived wire
+                    // (F-LEGACY-A11Y-SETTEXT): the focus commit retired
+                    // this handle and nothing can prove the session's
+                    // field is the targeted control, so do NOT apply the
+                    // text across the commit. The tap has focused the
+                    // field; returning false is truthful — the service
+                    // reacquires the fresh focused node and repeats
+                    // ACTION_SET_TEXT on the live session.
+                    return false
+                }
+            }
             if (transitionBlocksInput() || displaySceneEngine() !== owner ||
                 semanticsBridgeState.virtualIdFor(node.id) != virtualId || textInputSession.current?.id != node.id
             ) return false
