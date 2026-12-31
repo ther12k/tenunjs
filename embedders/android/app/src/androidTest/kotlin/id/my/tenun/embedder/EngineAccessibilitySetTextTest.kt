@@ -7,6 +7,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -79,11 +80,12 @@ class EngineAccessibilitySetTextTest {
             .single { it.input.id == id }.input
 
     private fun findNodeByLabel(provider: android.view.accessibility.AccessibilityNodeProvider, label: String): Pair<Int, AccessibilityNodeInfo> {
-        var id = 1
-        while (id < 64) {
+        // A virtual id with no node must advance the search. With `continue`
+        // in a hand-rolled while loop it skipped the increment, so a scene
+        // without the label looped forever instead of reaching the failure.
+        for (id in 1 until 64) {
             val info = provider.createAccessibilityNodeInfo(id) ?: continue
             if (label == info.hintText?.toString() || label == info.contentDescription?.toString()) return id to info
-            id++
         }
         throw AssertionError("no semantic node with hint/contentDescription \"$label\"")
     }
@@ -101,6 +103,10 @@ class EngineAccessibilitySetTextTest {
                 view.engine = engine
                 val provider = view.accessibilityNodeProvider!!
                 val (nodeId, info) = findNodeByLabel(provider, "Title")
+
+                // A label no node carries must fail the test, not hang it.
+                val missing = assertThrows(AssertionError::class.java) { findNodeByLabel(provider, "No such label") }
+                assertEquals("no semantic node with hint/contentDescription \"No such label\"", missing.message)
 
                 assertTrue("editable node exposes ACTION_SET_TEXT",
                     info.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT })
