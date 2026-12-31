@@ -404,6 +404,16 @@ export interface SemanticNode extends FixedPosition {
  * layouts differ byte-wise and break host-parity gates.
  */
 export interface SceneSemantics {
+  /**
+   * P1-01/Dot F-A11Y-ROUTE-IDENTITY: runtime screen-session identity
+   * (route + navigation epoch), stamped by ApplicationRuntime at render.
+   * Hosts retire every virtual id when it changes, so a stale platform
+   * handle from a previous screen can never resolve an identical-looking
+   * control (same bounds-derived id, label, tap index) on the new screen.
+   * Optional unknown-field precedent: old hosts ignore it; absent means
+   * the bundle makes no owner claim (legacy continuity rules apply).
+   */
+  ownerId?: string;
   semanticsVersion: 1;
   nodes: SemanticNode[];
 }

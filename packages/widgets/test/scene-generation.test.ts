@@ -88,6 +88,40 @@ function harness() {
   return { app, handoff, committed, lastGen, tapId, ack, state };
 }
 
+describe("semantic route ownership", () => {
+  test("identical screens get distinct owners across navigation and restore", () => {
+    const screen = (name: string) => defineScreen({
+      name, initialState: () => ({}), actions: {},
+      view: () => jsx(Button, { onPress: () => {}, children: "Open" }) as never,
+    }) as never;
+    const app = new ApplicationRuntime({ screens: { A: screen("A"), B: screen("B") }, initial: "A", theme } as never);
+    const owner = () => {
+      const id = app.render().scene.semantics?.ownerId;
+      expect(id).toBeTruthy();
+      return id;
+    };
+    const a = owner();
+    expect(owner()).toBe(a);
+    app.navigate("A");
+    expect(owner()).toBe(a);
+    app.navigate("B");
+    const b = owner();
+    expect(b).not.toBe(a);
+    expect(app.goBack()).toBe(true);
+    const back = owner();
+    expect(back).not.toBe(a);
+    expect(back).not.toBe(b);
+    const snapshot = app.exportState();
+    app.navigate("B");
+    const beforeRestore = owner();
+    app.restore(snapshot);
+    expect(owner()).not.toBe(beforeRestore);
+    const beforeSameRestore = owner();
+    app.restore(snapshot);
+    expect(owner()).not.toBe(beforeSameRestore);
+  });
+});
+
 describe("P1-01 scene generation ownership", () => {
   test("rejected scene B never dispatches B; retained A stays authoritative", () => {
     const h = harness();

@@ -312,6 +312,7 @@ export class ApplicationRuntime {
   /** TN-142: latest payload per state channel (latest-wins; see pushState). */
   private readonly stateChannels = new Map<string, unknown>();
   private current: string;
+  private routeEpoch = 0;
   private lastTapRuns: Array<() => void> = [];
   /**
    * P1-01 generation ownership. `acceptedBindings` is PINNED: rejected
@@ -568,6 +569,7 @@ export class ApplicationRuntime {
       ? null
       : normalizeSceneTransition(options.transition);
     if (this.current !== name) {
+      this.routeEpoch++;
       this.endTextInput();
       // Plan B2: Back routes through one owner. Every route CHANGE records
       // the origin for goBack() — same-name navigation never grows the
@@ -630,7 +632,10 @@ export class ApplicationRuntime {
     const origin = this.backStack.pop();
     if (origin === undefined) return false;
     this.pendingTransition = null;
-    if (this.current !== origin) this.endTextInput();
+    if (this.current !== origin) {
+      this.routeEpoch++;
+      this.endTextInput();
+    }
     this.current = origin;
     this.activateRoute(origin);
     this.notifyStale();
@@ -649,6 +654,7 @@ export class ApplicationRuntime {
     this.assertLive();
     let fields: Map<string, TextFieldBinding>;
     const { scene, semanticScene, tapRuns, textFields } = this.lowerCurrentScreen((id) => this.focusTextInput(fields.get(id)));
+    if (scene.semantics) scene.semantics.ownerId = `${this.current}#${this.routeEpoch}`;
     fields = new Map(textFields.map((binding) => [binding.props.id, binding]));
     const focused = textFields.find((binding) => binding.descriptor.focused)?.descriptor;
     const textInput = focused ? {
@@ -1119,6 +1125,7 @@ export class ApplicationRuntime {
       const replacements = pending.map(([name, state]) => this.mount(name, { state }));
       for (const session of replacements) this.sessions.set(session.name, session);
     }
+    if ((knownRoute && route !== this.current) || names.includes(this.current)) this.routeEpoch++;
     if (knownRoute) this.current = route;
     // The restored screen has not rendered yet: ids from the previously
     // committed scene must not dispatch against it.

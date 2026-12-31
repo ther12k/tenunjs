@@ -45,7 +45,8 @@ data class SceneTransition(
  * ordinary "tap"/"long-press" dispatch).
  */
 data class SceneSemantics(
-    val nodes: List<Node>
+    val nodes: List<Node>,
+    val ownerId: String? = null
 ) {
     data class Node(
         val id: String,
@@ -261,6 +262,11 @@ data class DisplayListScene(
                     "scene semantics version $version exceeds host support (1); update the host APK"
                 )
             }
+            val ownerId = if (json.has("ownerId")) {
+                val value = json.opt("ownerId")
+                if (value !is String || value.isEmpty()) throw SceneContractException("invalid semantics ownerId")
+                value
+            } else null
             val nodesJson = json.optJSONArray("nodes")
                 ?: throw SceneContractException("scene semantics is missing nodes")
             val nodes = ArrayList<SceneSemantics.Node>(nodesJson.length())
@@ -321,7 +327,7 @@ data class DisplayListScene(
                     )
                 )
             }
-            return SceneSemantics(nodes)
+            return SceneSemantics(nodes, ownerId)
         }
 
         fun parse(sceneJson: String): DisplayListScene? {

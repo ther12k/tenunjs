@@ -506,6 +506,16 @@ class TenunSurfaceView @JvmOverloads constructor(
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        // P1-01/Dot F-TRANSITION-INPUT: while a route transition paints
+        // interpolated layers, the committed scene's settled hit regions
+        // are not where controls appear. Suspend coordinate input until
+        // the accepted target settles — consume the gesture, dispatch
+        // nothing. (Identity-bound IME sessions are not coordinate input
+        // and keep their session/revision checks.)
+        if (isRouteTransitionActive()) {
+            cancelTouchGesture()
+            return true
+        }
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
             cancelTouchGesture()
             val owner = engine?.takeUnless { it.isDisposed } ?: return false
@@ -783,11 +793,17 @@ class TenunSurfaceView @JvmOverloads constructor(
                 // previously settled scene on the animation thread; the
                 // follow-up redraw defers to the in-flight transition.
                 val spec = applied.transition
-                if (spec != null && transitionSource != null && applied !== transitionSource) {
-                    beginRouteTransition(transitionSource, applied, spec)
+                val startsTransition = spec != null && transitionSource != null && applied !== transitionSource
+                if (startsTransition) {
+                    beginRouteTransition(transitionSource!!, applied, spec!!)
+                } else {
+                    // A later accepted scene that does not animate retires
+                    // any older in-flight animation: it must not keep
+                    // painting over the newest committed scene.
+                    clearRouteTransition()
                 }
                 if (adoptTextInput) adoptDisplayTextInput(applied, editResponse)
-                onSemanticsCommitted(applied.semantics)
+                onSemanticsCommitted(applied.semantics, startsTransition)
                 return true
             }
             SceneHolder.Outcome.REJECTED -> {
@@ -808,7 +824,7 @@ class TenunSurfaceView @JvmOverloads constructor(
                 }
                 return false
             }
-            SceneHolder.Outcome.NOT_A_DISPLAY_LIST -> Unit
+            SceneHolder.Outcome.NOT_A_DISPLAY_LIST -> clearRouteTransition()
         }
         try {
             val root = JSONObject(sceneJson)
@@ -1045,6 +1061,8 @@ class TenunSurfaceView @JvmOverloads constructor(
     private var transitionHandler: Handler? = null
     private var activeRouteTransition: RouteTransitionState? = null
 
+    private fun isRouteTransitionActive(): Boolean = synchronized(paintLock) { activeRouteTransition != null }
+
     /** Acceptance observation: frames the animation thread evaluated. */
     @Volatile var transitionFrameCountForTest: Int = 0
         private set
@@ -1099,7 +1117,7 @@ class TenunSurfaceView @JvmOverloads constructor(
                 // No surface: frames still evaluate (the clock keeps the
                 // transition honest); drawing resumes when a surface exists.
                 if (raw < 1f) transitionHandler?.postDelayed(this, FRAME_DELAY_MS)
-                else clearRouteTransition()
+                else clearRouteTransition(state)
                 return
             }
             synchronized(paintLock) {
@@ -1120,13 +1138,15 @@ class TenunSurfaceView @JvmOverloads constructor(
             if (raw < 1f) {
                 transitionHandler?.postDelayed(this, FRAME_DELAY_MS)
             } else {
-                clearRouteTransition()
+                clearRouteTransition(state)
             }
         }
     }
 
-    private fun clearRouteTransition() {
-        synchronized(paintLock) { activeRouteTransition = null }
+    private fun clearRouteTransition(expected: RouteTransitionState? = null) {
+        synchronized(paintLock) {
+            if (expected == null || activeRouteTransition === expected) activeRouteTransition = null
+        }
     }
 
     private fun ensureTransitionHandler(): Handler {
@@ -1416,6 +1436,7 @@ class TenunSurfaceView @JvmOverloads constructor(
             sceneHolder.current?.takeIf { scene -> scene.semantics?.nodes?.any { it === node } == true }
 
         override fun dispatchSemanticAction(node: SceneSemantics.Node, action: String): Boolean {
+            if (isRouteTransitionActive()) return false
             val scene = sceneFor(node) ?: return false
             if (node.disabled) return false
             val tapId = (if (action == "long-press") node.longPressTapId else node.pressTapId) ?: return false
@@ -1424,6 +1445,7 @@ class TenunSurfaceView @JvmOverloads constructor(
         }
 
         override fun setSemanticText(node: SceneSemantics.Node, text: String): Boolean {
+            if (isRouteTransitionActive()) return false
             if (sceneFor(node) == null || node.role != "textfield" || node.readOnly || node.disabled) return false
             val owner = displaySceneEngine() ?: return false
             val virtualId = semanticsBridgeState.virtualIdFor(node.id) ?: return false
@@ -1496,8 +1518,8 @@ class TenunSurfaceView @JvmOverloads constructor(
     }
 
     /** Applied-scene hook: advance the bridge and emit its diff as events. */
-    private fun onSemanticsCommitted(semantics: SceneSemantics?) {
-        val diff = semanticsBridgeState.onSceneCommitted(semantics)
+    private fun onSemanticsCommitted(semantics: SceneSemantics?, routeTransition: Boolean = false) {
+        val diff = semanticsBridgeState.onSceneCommitted(semantics, routeTransition && semantics?.ownerId == null)
         if (!isShown || context.getSystemService(AccessibilityManager::class.java)?.isEnabled != true) return
         if (diff.structureChanged) {
             // Services cache the host node's child list, not just individual nodes.

@@ -38,6 +38,7 @@ class SemanticsBridgeState {
     private val retiredIds = HashSet<Int>()
     private var nextVirtualId = FIRST_VIRTUAL_ID
     private var focusedVirtualId: Int? = null
+    private var currentOwnerId: String? = null
     private var current: Map<String, SceneSemantics.Node> = emptyMap()
     private var currentOrdered: List<SceneSemantics.Node> = emptyList()
 
@@ -70,23 +71,35 @@ class SemanticsBridgeState {
      * detectably rebound control must get a new id; a text field's ordinary
      * value/focus updates must not invalidate its action handle.
      */
-    fun onSceneCommitted(semantics: SceneSemantics?): CommitDiff {
-        val previous = current
-        val previousOrder = currentOrdered
+    /**
+     * [forceRetireAll] covers legacy bundles with no ownerId whose commit
+     * carries a route transition (animated navigation is a route change
+     * by definition). Owner-stamped scenes retire via owner change alone.
+     */
+    fun onSceneCommitted(semantics: SceneSemantics?, forceRetireAll: Boolean = false): CommitDiff {
         val previousFocus = focusedVirtualId
+        val ownerChanged = currentOwnerId != semantics?.ownerId || forceRetireAll
+        val oldOrder = currentOrdered
+        val previous = if (ownerChanged) emptyMap() else current
+        val previousOrder = if (ownerChanged) emptyList() else currentOrdered
+        if (ownerChanged || semantics == null) {
+            retiredIds.addAll(virtualIds.values)
+            virtualIds.clear()
+        }
+        currentOwnerId = semantics?.ownerId
         if (semantics == null) {
             current = emptyMap()
             currentOrdered = emptyList()
             virtualIds.clear()
             val cleared = previousFocus != null
             focusedVirtualId = null
-            return CommitDiff(emptyList(), emptyList(), cleared, previousOrder.isNotEmpty())
+            return CommitDiff(emptyList(), emptyList(), cleared, ownerChanged || oldOrder.isNotEmpty())
         }
         val ordered = semantics.nodes
         val reboundIds = ordered.filter { node ->
             previous[node.id]?.let { wasRebound(it, node) } == true
         }.mapTo(HashSet()) { it.id }
-        val structureChanged = reboundIds.isNotEmpty() || previousOrder.size != ordered.size ||
+        val structureChanged = ownerChanged || reboundIds.isNotEmpty() || previousOrder.size != ordered.size ||
             ordered.indices.any { ordered[it].id != previousOrder[it].id }
         val byId = ordered.associateBy { it.id }
         for (id in reboundIds) virtualIds.remove(id)?.let { retiredIds.add(it) }

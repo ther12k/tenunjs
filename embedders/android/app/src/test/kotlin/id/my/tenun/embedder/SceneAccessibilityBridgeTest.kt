@@ -30,6 +30,55 @@ class SceneAccessibilityBridgeTest {
     )
 
     @Test
+    fun ownerIdentityRetiresHandlesWithoutBreakingFieldUpdates() {
+        val state = SemanticsBridgeState()
+        val button = node("bounds", role = "button", label = "Open", pressTapId = 0)
+        val field = node("field", role = "textfield", value = "one", pressTapId = 1)
+        state.onSceneCommitted(SceneSemantics(listOf(button, field), "A#0"))
+        val oldButton = state.virtualIdFor("bounds")!!
+        val oldField = state.virtualIdFor("field")!!
+        assertTrue(state.setAccessibilityFocus(oldField))
+        state.onSceneCommitted(SceneSemantics(listOf(button, field.copy(value = "two", focused = true)), "A#0"))
+        assertEquals(oldField, state.virtualIdFor("field"))
+        assertEquals(oldField, state.focusedVirtualId())
+        val diff = state.onSceneCommitted(SceneSemantics(listOf(button, field), "B#1"))
+        assertTrue(diff.structureChanged)
+        assertTrue(diff.focusCleared)
+        assertTrue(diff.announcements.isEmpty())
+        assertNull(state.nodeByVirtualId(oldButton))
+        assertNull(state.nodeByVirtualId(oldField))
+        val second = state.virtualIdFor("bounds")!!
+        assertTrue(second != oldButton)
+        state.onSceneCommitted(SceneSemantics(listOf(button, field), "A#2"))
+        assertNull(state.nodeByVirtualId(second))
+        assertTrue(state.virtualIdFor("bounds") != oldButton)
+    }
+
+    @Test
+    fun legacyTransitionRetiresIdenticalNodes() {
+        val state = SemanticsBridgeState()
+        val semantics = SceneSemantics(listOf(node("button", role = "button", label = "Open", pressTapId = 0)))
+        state.onSceneCommitted(semantics)
+        val old = state.virtualIdFor("button")!!
+        assertTrue(state.setAccessibilityFocus(old))
+        val diff = state.onSceneCommitted(semantics, forceRetireAll = true)
+        assertTrue(diff.structureChanged)
+        assertTrue(diff.focusCleared)
+        assertNull(state.nodeByVirtualId(old))
+        assertTrue(state.virtualIdFor("button") != old)
+    }
+
+    @Test
+    fun ownerIdParsingIsStrict() {
+        assertEquals("route#1", DisplayListScene.parse(scene("""{"semanticsVersion":1,"ownerId":"route#1","nodes":[]}"""))!!.semantics!!.ownerId)
+        for (bad in listOf("\"\"", "42", "null", "false")) {
+            assertThrows(SceneContractException::class.java) {
+                DisplayListScene.parse(scene("""{"semanticsVersion":1,"ownerId":$bad,"nodes":[]}"""))
+            }
+        }
+    }
+
+    @Test
     fun parsesSemanticsBlockStrictly() {
         val semantics = """{"semanticsVersion":1,"nodes":[
             {"id":"plus","role":"button","label":"Plus","bounds":{"x":0,"y":0,"w":96,"h":64},
