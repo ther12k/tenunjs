@@ -67,8 +67,14 @@ data class SceneSemantics(
         val longPressTapId: Int?,
         /** Non-null when the node lives in this scroll region's CONTENT space. */
         val scroll: String?,
-        val liveRegion: Boolean
-    )
+        val liveRegion: Boolean,
+        /** Whether the effective press binding was declared as a field focus action. */
+        val pressIsFocus: Boolean = false
+    ) {
+        internal fun canStartOwnerlessTextEdit(): Boolean =
+            role == "textfield" && !readOnly && !disabled && !focused &&
+                pressTapId != null && pressIsFocus && !id.startsWith("sem@")
+    }
 }
 
 data class DisplayListScene(
@@ -203,6 +209,42 @@ data class DisplayListScene(
         return null
     }
 
+    internal fun canStartOwnerlessTextEdit(target: SceneSemantics.Node): Boolean =
+        semantics?.ownerId == null && target.canStartOwnerlessTextEdit() &&
+            editableInput(target.id)?.let { !it.focused } == true
+
+    private fun editableInput(id: String): TextInputDescriptor? = ops.asSequence().flatMap { op ->
+        if (op is Op.ScrollRegionOp) op.ops.asSequence() else sequenceOf(op)
+    }.filterIsInstance<Op.TextInputOp>().firstOrNull { it.input.id == id }?.input?.takeUnless { it.readOnly }
+
+    /**
+     * Ownerless ACTION_SET_TEXT may finish the declared focus tap it just
+     * dispatched, not look up a replacement target by ID alone. Require
+     * a focus-only response in the same layout and action table.
+     */
+    internal fun isOwnerlessFocusResponseTo(previous: DisplayListScene, target: SceneSemantics.Node): Boolean {
+        val before = previous.semantics ?: return false
+        val after = semantics ?: return false
+        if (transition != null || after.ownerId != null || !previous.canStartOwnerlessTextEdit(target) ||
+            before.nodes.none { it === target } || (sceneGen == null) != (previous.sceneGen == null) ||
+            designWidth != previous.designWidth || contentHeight != previous.contentHeight ||
+            background != previous.background || taps != previous.taps
+        ) return false
+
+        val oldInput = previous.editableInput(target.id) ?: return false
+        val newInput = focusedEditableInput()?.input ?: return false
+        val oldFocus = previous.focusedEditableInput()?.input
+        if (newInput.id != oldInput.id || newInput.revision != 0L ||
+            newInput.sessionId == oldFocus?.sessionId ||
+            newInput.copy(focused = false, sessionId = oldInput.sessionId, selection = oldInput.selection) != oldInput
+        ) return false
+        // Another editor may lose focus. Non-editor semantics and all
+        // other exposed fields stay the same; focus paint ops can change.
+        return after.nodes == before.nodes.map {
+            if (it.role == "textfield") it.copy(focused = it.id == target.id) else it
+        }
+    }
+
     /** Hit region; [payloadJson] is sent back verbatim on dispatch. */
     data class Tap(
         val x: Float,
@@ -281,6 +323,7 @@ data class DisplayListScene(
                 val role = node.optString("role", "")
                 if (role.isEmpty()) throw SceneContractException("semantic node \"$id\" is missing role")
                 var pressTapId: Int? = null
+                var pressIsFocus = false
                 var longPressTapId: Int? = null
                 val actionsJson = node.optJSONArray("actions")
                 if (actionsJson != null) {
@@ -290,8 +333,11 @@ data class DisplayListScene(
                         if (tapId < 0) {
                             throw SceneContractException("semantic node \"$id\" action is missing tapId")
                         }
-                        when (action.optString("name")) {
-                            "press", "focus" -> pressTapId = tapId
+                        when (val name = action.optString("name")) {
+                            "press", "focus" -> {
+                                pressTapId = tapId
+                                pressIsFocus = name == "focus"
+                            }
                             "long-press" -> longPressTapId = tapId
                             else -> throw SceneContractException(
                                 "semantic node \"$id\" has unknown action \"${action.optString("name")}\""
@@ -323,7 +369,8 @@ data class DisplayListScene(
                         pressTapId = pressTapId,
                         longPressTapId = longPressTapId,
                         scroll = if (node.has("scroll")) node.getString("scroll") else null,
-                        liveRegion = node.optBoolean("liveRegion", false)
+                        liveRegion = node.optBoolean("liveRegion", false),
+                        pressIsFocus = pressIsFocus
                     )
                 )
             }

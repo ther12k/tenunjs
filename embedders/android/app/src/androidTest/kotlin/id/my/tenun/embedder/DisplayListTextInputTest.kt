@@ -785,6 +785,29 @@ class DisplayListTextInputTest {
         }
     }
 
+    @Test
+    fun malformedLegacyCandidateDoesNotRetireAnAcceptedTransition() {
+        instrumentation.runOnMainSync {
+            val engine = TenunEngine(gestureBundle(versioned = true))
+            val view = TenunSurfaceView(instrumentation.targetContext)
+            try {
+                view.engine = engine
+                command(view, "TEST_TRANSITION", JSONObject().put("durationMs", 5000))
+                val accepted = view.committedSceneForTest().first!!
+                assertTrue(view.isTransitionActiveForTest)
+                assertFalse(view.syncFromScene("""{"root":{"children":[{"type":"button","text":"Not applied"},null]}}"""))
+                assertSame(accepted, view.committedSceneForTest().first)
+                assertTrue(view.isTransitionActiveForTest)
+                assertTrue(view.syncFromScene("""{"root":{"children":[]}}"""))
+                assertNull(view.committedSceneForTest().first)
+                assertFalse(view.isTransitionActiveForTest)
+            } finally {
+                view.engine = null
+                engine.destroy()
+            }
+        }
+    }
+
     private fun generationStats(engine: TenunEngine): JSONObject =
         JSONObject(engine.dispatchActionResult("TEST_STATS", "{}")!!)
 

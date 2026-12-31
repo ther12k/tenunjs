@@ -8,6 +8,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -29,9 +30,13 @@ import org.junit.runner.RunWith
 class EngineAccessibilitySetTextTest {
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
 
-    private val bundle = """
+    private fun bundle(
+        hasOwner: Boolean = true,
+        replaceOnTap: Boolean = false,
+        declaresFocus: Boolean = true
+    ): ByteArray = """
         (function () {
-          var nextSession = 1, routeEpoch = 1;
+          var nextSession = 1, routeEpoch = 1, generation = 0, accepted = 0;
           var input = {op:'text-input', id:'title', x:10, y:20, w:280, h:64,
             text:'', selection:{base:0,extent:0}, composing:null,
             focused:false, sessionId:0, revision:0, keyboardType:'text',
@@ -45,27 +50,38 @@ class EngineAccessibilitySetTextTest {
               designWidth:320, contentHeight:480, background:'#101014',
               ops:[input, notes],
               taps:[{x:10,y:20,w:280,h:64,action:'tap',payload:{id:0}}],
-              semantics:{semanticsVersion:1, ownerId:'editor#'+routeEpoch, nodes:[
+              semantics:{semanticsVersion:1, nodes:[
                 {id:'title', role:'textfield', label:'Title', value:input.text,
                  state:{focused:input.focused, readOnly:input.readOnly},
                  bounds:{x:10,y:20,w:280,h:64},
-                 actions:[{name:'press', tapId:0}]},
+                 actions:[{name:$declaresFocus ? 'focus' : 'press', tapId:0}]},
                 {id:'notes', role:'textfield', label:'Notes', value:notes.text,
                  state:{focused:false, readOnly:true},
                  bounds:{x:10,y:100,w:280,h:64}}
               ]}};
+            if ($hasOwner) {
+              scene.semantics.ownerId='editor#'+routeEpoch;
+              scene.sceneGen=++generation;
+            }
             if (durationMs) scene.transition={kind:'slide',direction:'forward',durationMs:durationMs};
             tenun_commit(JSON.stringify(scene));
           }
           globalThis.__tenun_dispatch_action = function (action, payloadJson) {
             var p = JSON.parse(payloadJson || '{}');
+            if (action === '__TENUN_SCENE_RESULT') {
+              var applied = $hasOwner && p.sceneGen===generation && p.status==='accepted';
+              if (applied) accepted=p.sceneGen;
+              return JSON.stringify({applied:applied});
+            }
             var a = action.toLowerCase();
+            if ($hasOwner && action!=='TEST_NEXT_ROUTE' && p.sceneGen!==accepted) throw new Error('stale scene');
             if (action === 'TEST_NEXT_ROUTE') {
               routeEpoch++;
               input.focused=false; input.sessionId=0; input.revision=0; input.composing=null;
             } else if (a === 'tap' && p.id === 0) {
               if (input.readOnly) throw new Error('read-only field');
               if (!input.focused) { input.focused=true; input.sessionId=++nextSession; input.revision=0; }
+              if ($replaceOnTap) input.text='replacement';
             } else if (action === 'TEXT_EDIT') {
               if (!input.focused || p.id !== input.id || p.sessionId !== input.sessionId || p.baseRevision !== input.revision)
                 throw new Error('stale text session/revision');
@@ -79,7 +95,7 @@ class EngineAccessibilitySetTextTest {
           };
           commit();
         })();
-    """.trimIndent()
+    """.trimIndent().toByteArray(Charsets.UTF_8)
 
     private fun descriptorOf(view: TenunSurfaceView, id: String): TextInputDescriptor =
         view.committedSceneForTest().first!!
@@ -104,12 +120,13 @@ class EngineAccessibilitySetTextTest {
     @Test
     fun setTextFocusesThenReplacesThroughTheRevisionedContract() {
         instrumentation.runOnMainSync {
-            val engine = TenunEngine(bundle.toByteArray(Charsets.UTF_8))
+            val engine = TenunEngine(bundle())
             val view = TenunSurfaceView(instrumentation.targetContext)
             try {
                 view.engine = engine
                 val provider = view.accessibilityNodeProvider!!
                 val (nodeId, info) = findNodeByLabel(provider, "Title")
+                assertNotNull(view.committedSceneForTest().first!!.sceneGen)
 
                 // A label no node carries must fail the test, not hang it.
                 val missing = assertThrows(AssertionError::class.java) { findNodeByLabel(provider, "No such label") }
@@ -147,9 +164,60 @@ class EngineAccessibilitySetTextTest {
     }
 
     @Test
+    fun ownerlessSetTextFinishesItsOwnFocusTapButCannotReuseItsRetiredHandle() {
+        instrumentation.runOnMainSync {
+            val engine = TenunEngine(bundle(hasOwner = false))
+            val view = TenunSurfaceView(instrumentation.targetContext)
+            try {
+                view.engine = engine
+                val provider = view.accessibilityNodeProvider!!
+                assertNull(view.committedSceneForTest().first!!.semantics!!.ownerId)
+                assertNull(view.committedSceneForTest().first!!.sceneGen)
+                val (stale, info) = findNodeByLabel(provider, "Title")
+                assertTrue(info.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT })
+                assertFalse(descriptorOf(view, "title").focused)
+                assertTrue(provider.performAction(stale, AccessibilityNodeInfo.ACTION_SET_TEXT, setTextArguments("first write")))
+                val focused = descriptorOf(view, "title")
+                assertTrue(focused.focused)
+                assertEquals("first write", focused.text)
+                assertNull(provider.createAccessibilityNodeInfo(stale))
+                assertFalse(provider.performAction(stale, AccessibilityNodeInfo.ACTION_CLICK, null))
+                assertFalse(provider.performAction(stale, AccessibilityNodeInfo.ACTION_SET_TEXT, setTextArguments("stale write")))
+                assertEquals(focused, descriptorOf(view, "title"))
+                val (fresh, _) = findNodeByLabel(provider, "Title")
+                assertTrue(provider.performAction(fresh, AccessibilityNodeInfo.ACTION_SET_TEXT, setTextArguments("second write")))
+                assertEquals("second write", descriptorOf(view, "title").text)
+                assertEquals(focused.sessionId, descriptorOf(view, "title").sessionId)
+            } finally {
+                view.engine = null
+                engine.destroy()
+            }
+        }
+    }
+
+    @Test
+    fun ownerlessFocusTapCannotContinueIntoAReplacementThatReusesTheFieldId() {
+        instrumentation.runOnMainSync {
+            val engine = TenunEngine(bundle(hasOwner = false, replaceOnTap = true))
+            val view = TenunSurfaceView(instrumentation.targetContext)
+            try {
+                view.engine = engine
+                val provider = view.accessibilityNodeProvider!!
+                val (old, _) = findNodeByLabel(provider, "Title")
+                assertFalse(provider.performAction(old, AccessibilityNodeInfo.ACTION_SET_TEXT, setTextArguments("wrong field")))
+                assertTrue(descriptorOf(view, "title").focused)
+                assertEquals("replacement", descriptorOf(view, "title").text)
+            } finally {
+                view.engine = null
+                engine.destroy()
+            }
+        }
+    }
+
+    @Test
     fun setTextCannotFocusAnIdenticalFieldOnAnotherRoute() {
         instrumentation.runOnMainSync {
-            val engine = TenunEngine(bundle.toByteArray(Charsets.UTF_8))
+            val engine = TenunEngine(bundle())
             val view = TenunSurfaceView(instrumentation.targetContext)
             try {
                 view.engine = engine
@@ -181,7 +249,7 @@ class EngineAccessibilitySetTextTest {
         lateinit var view: TenunSurfaceView
         var incomingId = 0
         instrumentation.runOnMainSync {
-            engine = TenunEngine(bundle.toByteArray(Charsets.UTF_8))
+            engine = TenunEngine(bundle())
             view = TenunSurfaceView(instrumentation.targetContext)
             view.engine = engine
         }
@@ -213,19 +281,11 @@ class EngineAccessibilitySetTextTest {
     }
 
     @Test
-    fun ownerlessSetTextFocusesThenRequiresReacquire() {
-        // F-LEGACY-A11Y-SETTEXT: the previous wire has no ownerId, so the
-        // focus tap's commit retires the field's handle and continuity
-        // cannot be proved. The contract is focus-then-reacquire, NOT
-        // one-shot: an unfocused ownerless field does not advertise
-        // ACTION_SET_TEXT, a direct attempt focuses without applying the
-        // text and returns false truthfully, and the reacquired focused
-        // node completes the write on the live session. (The versioned
-        // one-shot flow and stale-route rejection stay covered above.)
-        val ownerlessBundle = bundle.replace("ownerId:'editor#'+routeEpoch, ", "")
-        assertTrue("ownerless fixture must actually drop the ownerId", ownerlessBundle != bundle)
+    fun ownerlessFieldWithGenericPressRequiresReacquire() {
+        // A generic press can navigate or retarget; it is not a focus
+        // declaration. The live editor is usable only after reacquiring it.
         instrumentation.runOnMainSync {
-            val engine = TenunEngine(ownerlessBundle.toByteArray(Charsets.UTF_8))
+            val engine = TenunEngine(bundle(hasOwner = false, declaresFocus = false))
             val view = TenunSurfaceView(instrumentation.targetContext)
             try {
                 view.engine = engine
@@ -234,7 +294,7 @@ class EngineAccessibilitySetTextTest {
                 val (stale, info) = findNodeByLabel(provider, "Title")
                 assertTrue(info.isEditable)
                 assertFalse(
-                    "unfocused ownerless field must not advertise one-shot set-text",
+                    "a generic press must not advertise one-shot set-text without an owner",
                     info.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT }
                 )
                 assertTrue(info.actionList.any { it.id == AccessibilityNodeInfo.ACTION_FOCUS })
@@ -274,7 +334,7 @@ class EngineAccessibilitySetTextTest {
     @Test
     fun readOnlyFieldsAndContractViolationsRefuseFailVisibly() {
         instrumentation.runOnMainSync {
-            val engine = TenunEngine(bundle.toByteArray(Charsets.UTF_8))
+            val engine = TenunEngine(bundle())
             val view = TenunSurfaceView(instrumentation.targetContext)
             try {
                 view.engine = engine

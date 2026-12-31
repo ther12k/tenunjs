@@ -29,6 +29,7 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputContentInfo
 import android.view.inputmethod.InputMethodManager
+import org.json.JSONException
 import org.json.JSONObject
 
 /**
@@ -169,19 +170,18 @@ class LegacySceneCandidate private constructor(
             sceneJson: String,
             titleDisplayText: String,
             detailsDisplayText: String
-        ): LegacySceneCandidate? = try {
-            val children = JSONObject(sceneJson)
-                .optJSONObject("root")?.optJSONArray("children")
-                ?: return null
+        ): LegacySceneCandidate? {
+            val children = try {
+                JSONObject(sceneJson).optJSONObject("root")?.optJSONArray("children")
+            } catch (_: JSONException) {
+                null
+            } ?: return null
             val entries = ArrayList<String>()
             var buttonLabel: String? = null
             var resetTitle = false
             var resetDetails = false
             for (i in 0 until children.length()) {
-                // getJSONObject throws on a non-object child: that is the
-                // malformed-candidate signal, raised here during
-                // preparation instead of after incumbent state was cleared.
-                val node = children.getJSONObject(i)
+                val node = children.optJSONObject(i) ?: return null
                 when (node.optString("type")) {
                     "input" -> {
                         val value = node.optString("value")
@@ -202,9 +202,7 @@ class LegacySceneCandidate private constructor(
                     "button" -> buttonLabel = node.optString("text")
                 }
             }
-            LegacySceneCandidate(entries, buttonLabel, resetTitle, resetDetails)
-        } catch (e: Exception) {
-            null
+            return LegacySceneCandidate(entries, buttonLabel, resetTitle, resetDetails)
         }
     }
 }
@@ -808,13 +806,11 @@ class TenunSurfaceView @JvmOverloads constructor(
         syncFromScene(sceneJson, owner)
     }
 
-    fun syncFromScene(sceneJson: String) {
-        syncFromScene(sceneJson, engine)
-    }
+    fun syncFromScene(sceneJson: String): Boolean = syncFromScene(sceneJson, engine)
 
-    internal fun syncFromEngine(source: TenunEngine) {
-        if (source !== engine || source.isDisposed) return
-        syncFromScene(source.getLatestScene(), source)
+    internal fun syncFromEngine(source: TenunEngine): Boolean {
+        if (source !== engine || source.isDisposed) return false
+        return syncFromScene(source.getLatestScene(), source)
     }
 
     private fun displaySceneEngine(): TenunEngine? =
@@ -898,11 +894,7 @@ class TenunSurfaceView @JvmOverloads constructor(
             }
             SceneHolder.Outcome.NOT_A_DISPLAY_LIST -> Unit
         }
-        // Prepare and validate the WHOLE legacy candidate before any
-        // holder, painter, input, semantics, or entries mutation: a
-        // malformed legacy child must fail false with the incumbent
-        // display-list (or legacy) scene intact, never empty it and
-        // report success (F-LEGACY-SCENE-ATOMICITY).
+        // Validate every child before retiring any accepted state.
         val candidate = LegacySceneCandidate.prepare(
             sceneJson, titleField.displayText, detailsField.displayText
         ) ?: return false
@@ -912,12 +904,12 @@ class TenunSurfaceView @JvmOverloads constructor(
         }
         clearRouteTransition()
         sceneHolder.clear()
-        onSemanticsCommitted(null)
-        entries.clear()
-        entries.addAll(candidate.entries)
         if (candidate.resetTitle) titleField.reset()
         if (candidate.resetDetails) detailsField.reset()
+        entries.clear()
+        entries.addAll(candidate.entries)
         candidate.buttonLabel?.let { buttonLabel = it }
+        onSemanticsCommitted(null)
         redrawIfAwaitingSettledPaint()
         return true
     }
@@ -1448,7 +1440,12 @@ class TenunSurfaceView @JvmOverloads constructor(
      * semantic ACTION_CLICK dispatches the identical "tap"/"long-press"
      * a finger does (ADR-0025 rule 3).
      */
-    private fun dispatchSceneAction(scene: DisplayListScene, action: String, payloadJson: String?): Boolean {
+    private fun dispatchSceneAction(
+        scene: DisplayListScene,
+        action: String,
+        payloadJson: String?,
+        afterSync: ((DisplayListScene) -> Unit)? = null
+    ): Boolean {
         if (transitionBlocksInput()) return false
         val eng = displaySceneEngine()?.takeIf { sceneHolder.ownsScene(it, scene) } ?: return false
         val payload = taggedPayload(payloadJson, scene.sceneGen)
@@ -1457,7 +1454,9 @@ class TenunSurfaceView @JvmOverloads constructor(
         if (eng.dispatchActionResult(action, payload) == null || engine !== eng) return false
         // The committed scene arrives via tenun_commit;
         // the dispatch return value is engine state.
-        syncFromEngine(eng)
+        if (syncFromEngine(eng) && afterSync != null) {
+            sceneHolder.current?.takeIf { sceneHolder.ownsScene(eng, it) }?.let(afterSync)
+        }
         redraw()
         // Trial evidence still records handler success, not acceptance of
         // the resulting scene. OTA confirmation policy is a separate slice.
@@ -1506,35 +1505,39 @@ class TenunSurfaceView @JvmOverloads constructor(
             return dispatchSceneAction(scene, action, "{\"id\":$tapId}")
         }
 
+        override fun canSetSemanticText(node: SceneSemantics.Node): Boolean {
+            val scene = sceneFor(node) ?: return false
+            if (node.disabled || displaySceneEngine() == null) return false
+            return textInputSession.current?.id == node.id ||
+                (scene.semantics?.ownerId != null && !node.id.startsWith("sem@") && node.pressTapId != null) ||
+                scene.canStartOwnerlessTextEdit(node)
+        }
+
         override fun setSemanticText(node: SceneSemantics.Node, text: String): Boolean {
-            val scene = sceneFor(node)
-            if (transitionBlocksInput() || scene == null ||
-                node.role != "textfield" || node.readOnly || node.disabled
-            ) return false
+            if (transitionBlocksInput() || node.role != "textfield" || node.readOnly || node.disabled) return false
+            val scene = sceneFor(node) ?: return false
             val owner = displaySceneEngine() ?: return false
-            val virtualId = semanticsBridgeState.virtualIdFor(node.id) ?: return false
-            // Focus via the ordinary tap, then require the same semantic
-            // control and engine to have adopted the editing session.
-            if (textInputSession.current?.id != node.id) {
-                // Capture before the tap commits a replacement scene.
-                val provableContinuity = semanticsBridgeState.hasProvableContinuity(node)
-                if (!dispatchSemanticAction(node, "tap")) return false
-                if (!provableContinuity) {
-                    // Ownerless / bounds-derived wire
-                    // (F-LEGACY-A11Y-SETTEXT): the focus commit retired
-                    // this handle and nothing can prove the session's
-                    // field is the targeted control, so do NOT apply the
-                    // text across the commit. The tap has focused the
-                    // field; returning false is truthful — the service
-                    // reacquires the fresh focused node and repeats
-                    // ACTION_SET_TEXT on the live session.
-                    return false
-                }
+            var editScene = scene
+            var focusedToken = textInputSession.token()?.takeIf { it.id == node.id }
+            if (focusedToken == null) {
+                val tapId = node.pressTapId ?: return false
+                val virtualId = semanticsBridgeState.virtualIdFor(node.id) ?: return false
+                // Only the accepted response to this exact tap can grant
+                // a one-shot continuation, before dispatch callbacks run.
+                if (!dispatchSceneAction(scene, "tap", "{\"id\":$tapId}") { applied ->
+                    if (scene.semantics?.ownerId == null) {
+                        if (!applied.isOwnerlessFocusResponseTo(scene, node)) return@dispatchSceneAction
+                    } else if (semanticsBridgeState.virtualIdFor(node.id) != virtualId) {
+                        return@dispatchSceneAction
+                    }
+                    val adopted = textInputSession.current ?: return@dispatchSceneAction
+                    if (adopted.id != node.id || applied.focusedEditableInput()?.input !== adopted) return@dispatchSceneAction
+                    editScene = applied
+                    focusedToken = textInputSession.token()
+                }) return false
             }
-            if (transitionBlocksInput() || displaySceneEngine() !== owner ||
-                semanticsBridgeState.virtualIdFor(node.id) != virtualId || textInputSession.current?.id != node.id
-            ) return false
-            val token = textInputSession.token() ?: return false
+            val token = focusedToken ?: return false
+            if (transitionBlocksInput() || !sceneHolder.ownsScene(owner, editScene)) return false
             // ACTION_SET_TEXT is a full replacement by Android contract:
             // selection collapses to the end and no composition survives.
             val value = TextInputValue(text, TextInputSelection(text.length, text.length), null)

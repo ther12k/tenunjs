@@ -57,72 +57,9 @@ class TenunSurfaceViewTest {
     }
 
     @Test
-    fun testSyncFromScene() {
-        // Mirrors TenunSurfaceView.syncFromScene semantics (kept in sync by
-        // hand; the view itself cannot be instantiated on the JVM):
-        //  - non-empty scene values do NOT overwrite local field text (the JS
-        //    application is the state authority; the view renders its own
-        //    editing state),
-        //  - an EMPTY scene value against non-empty local text resets the
-        //    field (the app clears state only in ADD_ENTRY),
-        //  - listItems rebuild the entries list.
-        val titleField = EditableFieldState()
-        val detailsField = EditableFieldState()
-        val entries = mutableListOf<String>()
-
-        fun syncFromScene(sceneJson: String) {
-            val root = org.json.JSONObject(sceneJson)
-            val children = root.getJSONObject("root").getJSONArray("children")
-            entries.clear()
-            for (i in 0 until children.length()) {
-                val node = children.getJSONObject(i)
-                when (node.getString("type")) {
-                    "input" -> {
-                        val f = node.getString("field")
-                        val v = node.getString("value")
-                        if (f == "title" && v.isEmpty() && titleField.displayText.isNotEmpty()) titleField.reset()
-                        if (f == "details" && v.isEmpty() && detailsField.displayText.isNotEmpty()) detailsField.reset()
-                    }
-                    "listItem" -> {
-                        val t = node.getString("title")
-                        val d = node.getString("details")
-                        entries.add(if (d.isNotEmpty()) "$t - $d" else t)
-                    }
-                }
-            }
-        }
-
-        // Scene echoing non-empty values while the user is typing: local
-        // editing state must be preserved, not replaced.
-        titleField.commit("Buy Milk")
-        detailsField.commit("2 Gallons")
-        syncFromScene(
-            """
-            {
-              "root": {
-                "id": 0,
-                "type": "column",
-                "children": [
-                  { "id": 1, "type": "input", "field": "title", "value": "Buy Milk" },
-                  { "id": 2, "type": "input", "field": "details", "value": "2 Gallons" },
-                  { "id": 3, "type": "button", "text": "Add Entry", "action": "ADD_ENTRY" },
-                  { "id": 100, "type": "listItem", "title": "First Item", "details": "Notes" }
-                ]
-              },
-              "entryCount": 1
-            }
-            """.trimIndent()
-        )
-        assertEquals("Buy Milk", titleField.displayText)
-        assertEquals("2 Gallons", detailsField.displayText)
-        assertEquals(1, entries.size)
-        assertEquals("First Item - Notes", entries[0])
-
-        // Post-ADD_ENTRY scene on the FIRST add: both values empty, first
-        // listItem present, local entries list still empty before this sync.
-        // Regression for the first-add clearing defect: the reset must not
-        // depend on the entries list already being non-empty.
-        syncFromScene(
+    fun firstLegacyAddResetsBothFields() {
+        // ADD_ENTRY clears both drafts even when there were no prior entries.
+        val added = LegacySceneCandidate.prepare(
             """
             {
               "root": {
@@ -137,12 +74,13 @@ class TenunSurfaceViewTest {
               },
               "entryCount": 1
             }
-            """.trimIndent()
-        )
-        assertEquals("", titleField.displayText)
-        assertEquals("", detailsField.displayText)
-        assertEquals(1, entries.size)
-        assertEquals("Buy Milk - 2 Gallons", entries[0])
+            """.trimIndent(),
+            titleDisplayText = "Buy Milk",
+            detailsDisplayText = "2 Gallons"
+        )!!
+        assertTrue(added.resetTitle)
+        assertTrue(added.resetDetails)
+        assertEquals(listOf("Buy Milk - 2 Gallons"), added.entries)
     }
 
     @Test
@@ -420,7 +358,7 @@ class TenunSurfaceViewTest {
               { "type": "input", "field": "title", "value": "" },
               { "type": "input", "field": "details", "value": "still typing" },
               { "type": "listItem", "title": "Buy Milk", "details": "2 Gallons" },
-              { "type": "listItem", "title": "Solo", "details": "" },
+              { "type": "listItem", "title": "Solo" },
               { "type": "button", "text": "Add" },
               { "type": "button", "text": "Add Entry" }
             ] } }

@@ -2,6 +2,7 @@ package id.my.tenun.embedder
 
 import android.os.SystemClock
 import android.view.MotionEvent
+import android.view.inputmethod.EditorInfo
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
@@ -88,6 +89,7 @@ class LegacySceneAtomicityTest {
                 view.engine = engine
                 val incumbent = view.committedSceneForTest().first!!
                 assertTrue("focused descriptor adopted an editor session", view.hasActiveTextInputSession())
+                val editor = view.onCreateInputConnection(EditorInfo()) ?: error("no editor for incumbent field")
                 val titleId = titleNodeId(view)
                 assertTrue("incumbent semantics expose the field", titleId != null)
                 // Retained legacy state from before the mode switch: a
@@ -108,10 +110,11 @@ class LegacySceneAtomicityTest {
                     ]}}"""
                 )
                 for (candidate in malformed) {
-                    view.syncFromScene(candidate)
+                    assertFalse(view.syncFromScene(candidate))
                     assertSame("accepted scene survives a malformed legacy candidate",
                         incumbent, view.committedSceneForTest().first)
                     assertTrue("editor session survives", view.hasActiveTextInputSession())
+                    assertEquals("A", editor.getTextBeforeCursor(20, 0).toString())
                     assertEquals("semantics survive", titleId, titleNodeId(view))
                     assertEquals(listOf("incumbent entry"), view.entries)
                     assertEquals("Add Entry", view.buttonLabel)
@@ -127,15 +130,16 @@ class LegacySceneAtomicityTest {
                 // mode, editor, and semantics retire; entries, label, and
                 // the ADD_ENTRY field reset apply together.
                 touch(view, MotionEvent.ACTION_DOWN)
-                view.syncFromScene(
+                assertTrue(view.syncFromScene(
                     """{"root":{"children":[
                       {"type":"input","field":"title","value":""},
                       {"type":"listItem","title":"Buy Milk","details":"2 Gallons"},
                       {"type":"button","text":"Add"}
                     ]}}"""
-                )
+                ))
                 assertNull(view.committedSceneForTest().first)
                 assertFalse(view.hasActiveTextInputSession())
+                assertNull(editor.getTextBeforeCursor(20, 0))
                 assertNull("semantics retire with the display-list scene", titleNodeId(view))
                 assertEquals(listOf("Buy Milk - 2 Gallons"), view.entries)
                 assertEquals("Add", view.buttonLabel)

@@ -181,6 +181,39 @@ class SceneAccessibilityBridgeTest {
     }
 
     @Test
+    fun ownerlessFocusResponseCanFinishOnlyTheInFlightEdit() {
+        val field = node("title", role = "textfield", label = "Title", value = "A", pressTapId = 0).copy(pressIsFocus = true)
+        val input = TextInputDescriptor(
+            id = field.id, x = field.x, y = field.y, w = field.w, h = field.h, text = "A",
+            selection = TextInputSelection(0, 0), composing = null, focused = false,
+            sessionId = 0, revision = 0, keyboardType = "text", returnAction = "done", readOnly = false, label = "Title"
+        )
+        val before = DisplayListScene(320f, 480f, "#101014", listOf(DisplayListScene.Op.TextInputOp(input)),
+            emptyList(), semantics = SceneSemantics(listOf(field)))
+        val focused = input.copy(focused = true, sessionId = 7, selection = TextInputSelection(1, 1))
+        val after = before.copy(ops = listOf(DisplayListScene.Op.TextInputOp(focused)),
+            semantics = SceneSemantics(listOf(field.copy(focused = true))))
+        val state = SemanticsBridgeState()
+        state.onSceneCommitted(before.semantics)
+        val stale = state.virtualIdFor(field.id)!!
+        state.onSceneCommitted(after.semantics)
+        assertNull(state.nodeByVirtualId(stale))
+        assertTrue(after.isOwnerlessFocusResponseTo(before, field))
+        assertFalse(after.isOwnerlessFocusResponseTo(before, field.copy()))
+        val genericPress = field.copy(pressIsFocus = false)
+        val genericBefore = before.copy(semantics = SceneSemantics(listOf(genericPress)))
+        val genericAfter = after.copy(semantics = SceneSemantics(listOf(genericPress.copy(focused = true))))
+        assertFalse(genericAfter.isOwnerlessFocusResponseTo(genericBefore, genericPress))
+        assertFalse(after.copy(transition = SceneTransition("slide", 400, "forward")).isOwnerlessFocusResponseTo(before, field))
+        assertFalse(after.copy(taps = listOf(DisplayListScene.Tap(0f, 0f, 10f, 10f, "tap", "{}")))
+            .isOwnerlessFocusResponseTo(before, field))
+        assertFalse(after.copy(ops = listOf(DisplayListScene.Op.TextInputOp(focused.copy(text = "B"))))
+            .isOwnerlessFocusResponseTo(before, field))
+        assertFalse(after.copy(semantics = SceneSemantics(listOf(field.copy(focused = true, label = "Replacement"))))
+            .isOwnerlessFocusResponseTo(before, field))
+    }
+
+    @Test
     fun missingOwnerCannotProveContinuityEvenWithTheSameNamedButton() {
         val state = SemanticsBridgeState()
         val action = node("go", role = "button", label = "Go", pressTapId = 0)
