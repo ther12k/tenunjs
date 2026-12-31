@@ -3,7 +3,7 @@ okf_version: 0.2
 title: "TN-199: Scene transparency contract — optional transparent scenes with premultiplied RGBA host output"
 summary: "The lekuvo notch is a composited overlay: its scene must declare itself transparent so hosts paint no background fill and output premultiplied RGBA that the host composites. A new optional top-level scene field (transparent) follows the documented unknown-field precedent — hosts that predate it ignore it and degrade to the opaque background fill; nothing mobile changes."
 type: issue
-status: ready
+status: closed
 issue_id: "TN-199"
 priority: "P0"
 depends_on: []
@@ -11,6 +11,46 @@ adr: "ADR-0028"
 ---
 
 # TN-199 — Scene transparency contract
+
+## Status note (2026-12-15, closed)
+
+The contract landed in PR #292 (`169f665`). That merge changed no
+documentation and left required outcome 5 unverified. PR #303 closes
+both: it documents the field and the layout option in
+`04-api/widgets-and-styling.md`, and adds the Android fallback test.
+
+What is in place, by required outcome:
+
+1. **Wire** — `DisplayListScene.transparent?: true`; `background`
+   unchanged on the wire.
+2. **TS engine** — the `transparent` option of
+   `layoutScreen(theme, tree, viewport, textInput, options)`; a
+   non-boolean throws `INVALID_TRANSPARENCY`. `ApplicationRuntime` does
+   not expose the option, so only a host that calls `layoutScreen`
+   directly can declare a transparent scene.
+3. **skia-host** — three Rust tests in
+   `engine/render/skia-host/src/lib.rs`: a transparent scene clears to
+   premultiplied transparent, partial alpha stays premultiplied, and a
+   malformed wire value fails closed at parse.
+4. **gallery-preview renderer** — `renderer.test.ts` rejects non-boolean
+   wire values and skips the background fill on plain and transition
+   frames.
+5. **Android painter** — `AndroidOpaqueFallbackTest` (PR #303) drives the
+   production `TenunSurfaceView` painter with the flag omitted and with
+   `transparent: true`, and asserts the same opaque background and
+   painted pixels in both cases. The CI device gate runs it on PR #303.
+6. **Parity** — as twin tests, not a pixel comparison: skia-host asserts
+   the alpha of rendered pixels, and the preview renderer asserts the
+   same scenes issue no background fill. No test renders one scene
+   through both renderers and compares the output.
+
+A first run of the fallback test on an API 30 x86_64 emulator was
+recorded on 2026-11-20, before TN-203 and TN-204 changed
+`TenunSurfaceView`; PR #303 re-runs it at its own head.
+
+Not covered, and not claimed: a physical-device or window-compositor
+gate. Compositing, click-through and window concerns belong to
+lekuvo-host (TN-202); the framework stops at premultiplied RGBA.
 
 ## Purpose
 
