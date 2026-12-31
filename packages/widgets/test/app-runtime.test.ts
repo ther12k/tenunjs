@@ -5,6 +5,7 @@
  * the runtime functions (no JSX transform dependency here).
  */
 import { describe, expect, test } from "bun:test";
+import { runInNewContext } from "node:vm";
 import { defineAction, defineController, defineScreen, type ScreenActionContext } from "@tenunjs/core";
 import { jsx, jsxs } from "@tenunjs/jsx-runtime";
 import {
@@ -234,6 +235,94 @@ describe("ApplicationRuntime — execution contract", () => {
       runtime.pushTo("alias", "increment");
       expect((runtime.exportState().states.counter as typeof state).count).toBe(1);
       expect(copied.count).toBe(0);
+    });
+
+    function foreignSnapshotState() {
+      return runInNewContext(`(() => {
+        class CustomState {}
+        class CustomArray extends Array {}
+        const item = Object.assign(Object.create(null), { quantity: 0 });
+        const state = {
+          count: 0,
+          item,
+          items: [item, , null],
+          instance: new CustomState(),
+          customArray: new CustomArray(),
+          accessor: { get value() { throw new Error("getter must not run"); } },
+          custom: { toJSON() { throw new Error("serializer must not run"); } },
+        };
+        state.self = state;
+        Object.defineProperty(state, "hidden", { value: item });
+        Object.freeze(state.items);
+        return Object.preventExtensions(state);
+      })()`) as {
+        count: number;
+        item: { quantity: number };
+        items: Array<{ quantity: number } | null>;
+        self: unknown;
+        instance: object;
+        customArray: unknown[];
+        accessor: object;
+        custom: object;
+      };
+    }
+
+    test("export detaches foreign-realm plain records and arrays", () => {
+      const state = foreignSnapshotState();
+      expect(Object.getPrototypeOf(state)).not.toBe(Object.prototype);
+      expect(Object.getPrototypeOf(state.items)).not.toBe(Array.prototype);
+      const runtime = makeRuntime({}, { counter: { ...counterScreen(), initialState: () => state } });
+      const copy = runtime.exportState().states.counter as typeof state;
+
+      expect(copy).not.toBe(state);
+      expect(copy.items).not.toBe(state.items);
+      expect(copy.self).toBe(copy);
+      expect(copy.items[0]).toBe(copy.item);
+      expect(copy.item).not.toBe(state.item);
+      expect(Object.getPrototypeOf(copy.item)).toBeNull();
+      expect(1 in copy.items).toBe(false);
+      expect(Object.isFrozen(copy.items)).toBe(true);
+      expect(Object.isExtensible(copy)).toBe(false);
+      expect(Object.getOwnPropertyDescriptor(copy, "hidden")).toEqual({
+        value: copy.item, configurable: false, enumerable: false, writable: false,
+      });
+      expect(Object.getOwnPropertyDescriptor(copy, "hidden")?.value).toBe(copy.item);
+      for (const key of ["instance", "customArray", "accessor", "custom"] as const) {
+        expect(copy[key]).toBe(state[key]);
+      }
+      runtime.push("increment");
+      state.item.quantity++;
+      expect(copy.count).toBe(0);
+      expect(copy.items[0]?.quantity).toBe(0);
+    });
+
+    test("restore isolates two runtimes from the same foreign-realm snapshot", () => {
+      const state = foreignSnapshotState();
+      const snapshot = { route: "counter", states: { counter: state }, stateSchema: APPLICATION_STATE_SCHEMA };
+      const first = makeRuntime();
+      const second = makeRuntime();
+      first.restore(snapshot);
+      second.restore(snapshot);
+
+      first.push("increment");
+      expect(state.count).toBe(0);
+      expect((second.exportState().states.counter as typeof state).count).toBe(0);
+      state.count = 9;
+      expect((first.exportState().states.counter as typeof state).count).toBe(1);
+      expect((second.exportState().states.counter as typeof state).count).toBe(0);
+    });
+
+    test("foreign-realm data with an inherited serializer stays by reference", () => {
+      const state = runInNewContext(`(() => {
+        const state = { count: 0 };
+        Object.defineProperty(Object.prototype, "toJSON", {
+          get() { throw new Error("serializer getter must not run during copying"); },
+        });
+        return state;
+      })()`);
+      const runtime = makeRuntime();
+      runtime.restore({ states: { counter: state }, stateSchema: APPLICATION_STATE_SCHEMA });
+      expect(runtime.exportState().states.counter).toBe(state);
     });
 
     test("copies retain the extensibility of frozen and non-extensible data", () => {
@@ -530,6 +619,25 @@ describe("ApplicationRuntime — fail-closed contract", () => {
     } catch (error) {
       expect((error as ApplicationRuntimeError).code).toBe("UNKNOWN_SCREEN");
     }
+  });
+
+  test.each(["toString", "inherited"])("initial route %s must be an own registry entry", (initial) => {
+    const screens = Object.assign(Object.create({ inherited: otherScreen() }), { counter: counterScreen() });
+    expect(() => new ApplicationRuntime({ initial, screens, theme })).toThrow(
+      /initial route .* is not a registered screen/,
+    );
+  });
+
+  test.each(["toString", "inherited"])("navigating to %s leaves the incumbent route and taps intact", (route) => {
+    const screens = Object.assign(Object.create({ inherited: otherScreen() }), { counter: counterScreen() });
+    const runtime = new ApplicationRuntime({ initial: "counter", screens, theme });
+    const id = firstTapId(runtime);
+
+    expect(() => runtime.navigate(route)).toThrow(/unknown screen/);
+    expect(runtime.route()).toBe("counter");
+    expect(runtime.canGoBack()).toBe(false);
+    runtime.dispatch("TAP", { id });
+    expect(runtime.exportState().states).toEqual({ counter: { count: 1 } });
   });
 
   test("unknown dispatch verb throws UNKNOWN_ACTION", () => {

@@ -160,6 +160,16 @@ export class ApplicationRuntimeError extends Error {
   }
 }
 
+function isSnapshotPrototype(prototype: object, intrinsic: ObjectConstructor | ArrayConstructor): boolean {
+  if (prototype === intrinsic.prototype) return true;
+  // A foreign realm has distinct intrinsics. Check the prototype's own
+  // constructor and its backlink, without invoking accessors or trusting a name.
+  const constructor = Object.getOwnPropertyDescriptor(prototype, "constructor")?.value;
+  return typeof constructor === "function" &&
+    Function.prototype.toString.call(constructor) === Function.prototype.toString.call(intrinsic) &&
+    Object.getOwnPropertyDescriptor(constructor, "prototype")?.value === prototype;
+}
+
 /** Copy plain record and array data without normalizing through JSON or
  *  requiring structuredClone (a bare QuickJS host need not provide it).
  *  Custom objects and objects with accessors or serializers retain their
@@ -171,7 +181,7 @@ function copySnapshotData(value: unknown, copies: WeakMap<object, object>): unkn
 
   const prototype = Object.getPrototypeOf(value);
   const array = Array.isArray(value);
-  if (prototype !== null && prototype !== (array ? Array.prototype : Object.prototype)) return value;
+  if (prototype !== null && !isSnapshotPrototype(prototype, array ? Array : Object)) return value;
   const properties = Object.getOwnPropertyDescriptors(value) as Record<PropertyKey, PropertyDescriptor>;
   const keys = Reflect.ownKeys(properties);
   // Leave executable properties to the existing serializer, with their original receiver.
@@ -179,6 +189,14 @@ function copySnapshotData(value: unknown, copies: WeakMap<object, object>): unkn
     const property = properties[key];
     return !("value" in property) || (key === "toJSON" && typeof property.value === "function");
   })) return value;
+  if (!Object.hasOwn(properties, "toJSON")) {
+    for (let parent = prototype; parent !== null; parent = Object.getPrototypeOf(parent)) {
+      const serializer = Object.getOwnPropertyDescriptor(parent, "toJSON");
+      if (serializer === undefined) continue;
+      if (!("value" in serializer) || typeof serializer.value === "function") return value;
+      break;
+    }
+  }
 
   const copy: object = array ? Object.setPrototypeOf([], prototype) : Object.create(prototype);
   copies.set(value, copy);
@@ -282,7 +300,7 @@ export class ApplicationRuntime {
     if (!options.screens || typeof options.screens !== "object") {
       throw new ApplicationRuntimeError("INVALID_INITIAL_SCREEN", "runtime requires a screens registry");
     }
-    if (!(options.initial in options.screens)) {
+    if (!Object.hasOwn(options.screens, options.initial)) {
       throw new ApplicationRuntimeError(
         "INVALID_INITIAL_SCREEN",
         `initial route "${options.initial}" is not a registered screen`
@@ -495,7 +513,7 @@ export class ApplicationRuntime {
 
   navigate(name: string, options?: NavigateOptions): void {
     this.assertLive();
-    if (!(name in this.screens)) {
+    if (!Object.hasOwn(this.screens, name)) {
       throw new ApplicationRuntimeError("UNKNOWN_SCREEN", `unknown screen "${name}"`);
     }
     // TN-169: a navigation may request a host-evaluated transition. The
@@ -885,7 +903,7 @@ export class ApplicationRuntime {
     const names: string[] = [];
     if (states !== undefined) {
       for (const name of Object.keys(states)) {
-        if (Object.prototype.hasOwnProperty.call(this.screens, name)) {
+        if (Object.hasOwn(this.screens, name)) {
           names.push(name);
         } else if (!ignoreUnknown) {
           throw new ApplicationRuntimeError(
@@ -895,7 +913,7 @@ export class ApplicationRuntime {
         }
       }
     }
-    const knownRoute = route !== undefined && Object.prototype.hasOwnProperty.call(this.screens, route);
+    const knownRoute = route !== undefined && Object.hasOwn(this.screens, route);
     if (route !== undefined && !knownRoute && !ignoreUnknown) {
       throw new ApplicationRuntimeError(
         "UNKNOWN_SCREEN",
