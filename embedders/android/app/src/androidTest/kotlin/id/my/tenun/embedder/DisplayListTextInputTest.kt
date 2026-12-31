@@ -268,6 +268,11 @@ class DisplayListTextInputTest {
                 val ic = connection(view)
                 val provider = view.accessibilityNodeProvider!!
                 val (nodeId, _) = findNodeByLabel(provider, "Title")
+
+                // A label no node carries must fail the test, not hang it.
+                val missing = assertThrows(AssertionError::class.java) { findNodeByLabel(provider, "No such label") }
+                assertEquals("no semantic node with hint/contentDescription \"No such label\"", missing.message)
+
                 assertTrue(ic.beginBatchEdit())
                 assertTrue(ic.setComposingText("k", 1))
                 // Accessibility ACTION_SET_TEXT lands THROUGH the revisioned
@@ -340,11 +345,12 @@ class DisplayListTextInputTest {
     }
 
     private fun findNodeByLabel(provider: android.view.accessibility.AccessibilityNodeProvider, label: String): Pair<Int, android.view.accessibility.AccessibilityNodeInfo> {
-        var id = 1
-        while (id < 64) {
+        // A virtual id with no node must advance the search. With `continue`
+        // in a hand-rolled while loop it skipped the increment, so a scene
+        // without the label looped forever instead of reaching the failure.
+        for (id in 1 until 64) {
             val info = provider.createAccessibilityNodeInfo(id) ?: continue
             if (label == info.hintText?.toString() || label == info.contentDescription?.toString()) return id to info
-            id++
         }
         throw AssertionError("no semantic node with hint/contentDescription \"$label\"")
     }
