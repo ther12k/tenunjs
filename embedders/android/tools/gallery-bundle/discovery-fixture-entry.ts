@@ -64,8 +64,11 @@ host.__tenun_dispatch_action = (action, payloadJson) => {
   if (action === "result") return completed ?? JSON.stringify({ pending: true });
   if (action === "events") return JSON.stringify({ events });
   if (action === "cancel") {
+    // DISCOVERY_EVENT and this action run on the same engine thread in queue
+    // order. Snapshot before cancel so only already-delivered events count.
+    const eventsAtCancel = events.length;
     cancelSource?.cancel("fixture cancel");
-    return JSON.stringify({ ok: true });
+    return JSON.stringify({ ok: true, eventsAtCancel });
   }
   if (action === "metadata") {
     return JSON.stringify({
