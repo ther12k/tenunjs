@@ -32,9 +32,9 @@
  *  - The bundle is smoke-run in a script context before any device work:
  *    it must install `__tenun_dispatch_action` and commit a display-list
  *    scene, and the wrapper's entry-export check must pass.
- *  - The input host APK is read-only: the output may not be the same file
- *    (checked by path and file identity), and its package/launcher
- *    identity is verified with aapt2 before use.
+ *  - The input host APK is read-only: neither the generated files nor the
+ *    output APK may name it (checked by path and file identity). Its
+ *    package/launcher identity is verified with aapt2 before use.
  *  - A missing `--serial` is a usage error; the device list is never
  *    consulted implicitly.
  *  - Package replacement is refused unless `--replace` is passed, so an
@@ -531,7 +531,7 @@ export async function publishInjectedApk(params: {
       );
     }
     // Paths may have changed while external tools were running. Recheck at publication.
-    await assertOutputIsNotHost(outApk, hostApk);
+    await assertDestinationIsNotHost(outApk, hostApk);
     // The only write to the output path: atomic within one directory.
     await rename(workApk, outApk);
   } finally {
@@ -559,13 +559,13 @@ async function statApkIfPresent(path: string) {
  * is checked again once the host exists, for an alias through a symlinked
  * directory that is invisible before the build.
  */
-async function assertOutputIsNotHost(
-  outApk: string,
+async function assertDestinationIsNotHost(
+  destination: string,
   hostApk: string,
   { allowMissingHost = false } = {}
 ): Promise<void> {
-  if (outApk !== hostApk) {
-    const [out, host] = await Promise.all([statApkIfPresent(outApk), statApkIfPresent(hostApk)]);
+  if (destination !== hostApk) {
+    const [out, host] = await Promise.all([statApkIfPresent(destination), statApkIfPresent(hostApk)]);
     if (!host && !allowMissingHost) {
       throw new AndroidRunError("TJ_ERR_RUN_HOST_APK", `host APK not found: ${hostApk}`);
     }
@@ -573,7 +573,7 @@ async function assertOutputIsNotHost(
   }
   throw new AndroidRunError(
     "TJ_ERR_RUN_OUTPUT_COLLISION",
-    `output APK ${outApk} is the input host APK; the host artifact is read-only`
+    `destination ${destination} is the input host APK; the host artifact is read-only`
   );
 }
 
@@ -875,9 +875,16 @@ async function bundleEntry(params: {
   readonly entryPath: string;
   readonly wrapper: string;
   readonly bundlePath: string;
+  readonly hostPath?: string;
+  readonly allowMissingHost: boolean;
   readonly log: (line: string) => void;
 }): Promise<{ bundleSha256: string; sceneBytes: number }> {
-  const { run, projectRoot, entryPath, wrapper, bundlePath, log } = params;
+  const { run, projectRoot, entryPath, wrapper, bundlePath, hostPath, allowMissingHost, log } = params;
+  // Check both destinations before writing either one (Bun writes the bundle).
+  if (hostPath) {
+    await assertDestinationIsNotHost(bundlePath, hostPath, { allowMissingHost });
+    await assertDestinationIsNotHost(wrapper, hostPath, { allowMissingHost });
+  }
   await writeFile(wrapper, hostWrapperSource(entryPath.replace(/\\/g, "/")));
   const build = await exec(
     run,
@@ -909,6 +916,7 @@ async function bundleEntry(params: {
   if (/^\s*(import|export)\s/m.test(code)) {
     // Defensive: JS_Eval(GLOBAL) rejects module syntax outright.
     code = `(function(){\n${code}\n})();`;
+    if (hostPath) await assertDestinationIsNotHost(bundlePath, hostPath, { allowMissingHost });
     await writeFile(bundlePath, code);
   }
   const sceneBytes = smokeRunBundle(code);
@@ -964,6 +972,7 @@ export async function runAndroid(options: AndroidRunOptions): Promise<AndroidRun
   const outDir = join(projectRoot, "dist", "android");
   const bundlePath = join(outDir, HOST_ASSET_NAME);
   const outApk = resolve(options.outApk ?? join(outDir, "app-debug.apk"));
+  const hostPath = hostApkOption ?? (hostProject ? join(hostProject, HOST_APK_RELATIVE) : undefined);
 
   // ---- 2. preflight: everything that can fail, before anything is slow ----
   const tools: RunTools = {
@@ -986,8 +995,7 @@ export async function runAndroid(options: AndroidRunOptions): Promise<AndroidRun
       throw new AndroidRunError("TJ_ERR_RUN_SIGNER", `debug keystore not found: ${keystore} (pass --keystore)`);
     }
     // The host APK is read-only; refuse before it could be built or copied.
-    const hostPath = hostApkOption ?? join(hostProject!, HOST_APK_RELATIVE);
-    await assertOutputIsNotHost(outApk, hostPath, { allowMissingHost: hostProject !== undefined });
+    await assertDestinationIsNotHost(outApk, hostPath!, { allowMissingHost: hostProject !== undefined });
     if (hostProject && !toolLocation(join(hostProject, "gradlew"))) {
       const wrapper = join(hostProject, "gradlew");
       const remedy = existsSync(wrapper) ? "it is not executable (run: chmod +x gradlew)" : "not found";
@@ -1021,6 +1029,8 @@ export async function runAndroid(options: AndroidRunOptions): Promise<AndroidRun
     entryPath,
     wrapper,
     bundlePath,
+    hostPath,
+    allowMissingHost: bundleOnly || hostProject !== undefined,
     log,
   });
 
@@ -1038,7 +1048,7 @@ export async function runAndroid(options: AndroidRunOptions): Promise<AndroidRun
   // ---- 4. host APK ----------------------------------------------------------
   const hostApk = hostProject ? await buildHostApk(hostProject, log, run) : hostApkOption!;
   // The build may have created the file an --out-apk alias points at.
-  await assertOutputIsNotHost(outApk, hostApk);
+  await assertDestinationIsNotHost(outApk, hostApk);
   const identity = await readApkIdentity(run, tools.aapt2, hostApk);
   if (!identity.packageId.includes("tenun")) {
     throw new AndroidRunError(

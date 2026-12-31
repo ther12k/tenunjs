@@ -512,6 +512,30 @@ describe("tenun run android — the device stages, scripted", () => {
     }
   }, 120_000);
 
+  for (const filename of ["tenun-entry.generated.ts", HOST_ASSET_NAME]) {
+    test(`${filename} cannot alias the host APK`, async () => {
+      const fixture = await deviceFixture();
+      const { root, cleanup } = await makeProject();
+      try {
+        const outDir = join(root, "dist", "android");
+        await mkdir(outDir, { recursive: true });
+        const alias = join(outDir, filename);
+        await symlink(fixture.hostApk, alias);
+        const device = fakeDevice(fixture.tools);
+        await expect(runAndroid(optionsFor(root, fixture, device.runner))).rejects.toMatchObject({
+          code: "TJ_ERR_RUN_OUTPUT_COLLISION",
+          message: expect.stringContaining(alias),
+        });
+        expect(await readFile(fixture.hostApk, "utf8")).toBe("host-bytes");
+        expect(await readdir(outDir)).toEqual([filename]);
+        expect(device.trace()).not.toContain("bun build");
+      } finally {
+        await cleanup();
+        await fixture.cleanup();
+      }
+    }, 120_000);
+  }
+
   test("preflight fails closed when the output file identity cannot be checked", async () => {
     const fixture = await deviceFixture();
     const { root, cleanup } = await makeProject();
