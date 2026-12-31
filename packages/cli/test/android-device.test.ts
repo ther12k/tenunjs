@@ -512,6 +512,53 @@ describe("tenun run android — the device stages, scripted", () => {
     }
   }, 120_000);
 
+  test("preflight fails closed when the output file identity cannot be checked", async () => {
+    const fixture = await deviceFixture();
+    const { root, cleanup } = await makeProject();
+    try {
+      const outApk = join(root, "loop.apk");
+      await symlink(outApk, outApk);
+      const device = fakeDevice(fixture.tools);
+      await expect(runAndroid({ ...optionsFor(root, fixture, device.runner), outApk })).rejects.toMatchObject({
+        code: "TJ_ERR_RUN_OUTPUT_COLLISION",
+        message: expect.stringContaining("cannot verify APK file identity"),
+      });
+      expect(device.calls).toEqual([]);
+    } finally {
+      await cleanup();
+      await fixture.cleanup();
+    }
+  }, 120_000);
+
+  test("the publish step refuses a host alias that appears after the post-build check", async () => {
+    const fixture = await deviceFixture();
+    const { root, cleanup } = await makeProject();
+    try {
+      const hostApk = join(root, "host-link.apk");
+      const outApk = join(root, "output.apk");
+      await symlink(fixture.hostApk, hostApk);
+      await writeFile(outApk, "other-host-bytes");
+      const device = fakeDevice(fixture.tools, async (call) => {
+        if (call.command === fixture.tools.apksigner && call.args[0] === "verify") {
+          await rm(hostApk);
+          await symlink(outApk, hostApk);
+        }
+        return undefined;
+      });
+      await expect(runAndroid({ ...optionsFor(root, fixture, device.runner), hostApk, outApk })).rejects.toMatchObject({
+        code: "TJ_ERR_RUN_OUTPUT_COLLISION",
+      });
+      expect(device.trace()).toContain("apksigner verify");
+      expect(device.trace()).not.toContain("adb install -r -t");
+      expect(await readFile(outApk, "utf8")).toBe("other-host-bytes");
+      expect(await readFile(fixture.hostApk, "utf8")).toBe("host-bytes");
+      expect(await readdir(root)).not.toContainEqual(expect.stringMatching(/^\.tenun-run-/));
+    } finally {
+      await cleanup();
+      await fixture.cleanup();
+    }
+  }, 120_000);
+
   test("a missing keystore or tool fails in preflight, before any command runs", async () => {
     const fixture = await deviceFixture();
     const { root, cleanup } = await makeProject();

@@ -33,7 +33,7 @@
  *    it must install `__tenun_dispatch_action` and commit a display-list
  *    scene, and the wrapper's entry-export check must pass.
  *  - The input host APK is read-only: the output may not be the same file
- *    (compared by identity, not by path string), and its package/launcher
+ *    (checked by path and file identity), and its package/launcher
  *    identity is verified with aapt2 before use.
  *  - A missing `--serial` is a usage error; the device list is never
  *    consulted implicitly.
@@ -530,6 +530,8 @@ export async function publishInjectedApk(params: {
         `apksigner verify failed: ${(verify.stderr || verify.stdout).trim()}`
       );
     }
+    // Paths may have changed while external tools were running. Recheck at publication.
+    await assertOutputIsNotHost(outApk, hostApk);
     // The only write to the output path: atomic within one directory.
     await rename(workApk, outApk);
   } finally {
@@ -537,13 +539,16 @@ export async function publishInjectedApk(params: {
   }
 }
 
-/** True when both paths name the same file (through symlinks and case). */
-async function sameFile(a: string, b: string): Promise<boolean> {
+async function statApkIfPresent(path: string) {
   try {
-    const [first, second] = await Promise.all([stat(a), stat(b)]);
-    return first.dev === second.dev && first.ino === second.ino;
-  } catch {
-    return false;
+    return await stat(path, { bigint: true });
+  } catch (error) {
+    // A missing path can be normal; an uninspectable path is not safe to publish to.
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw new AndroidRunError(
+      "TJ_ERR_RUN_OUTPUT_COLLISION",
+      `cannot verify APK file identity for ${path}: ${(error as Error).message}`
+    );
   }
 }
 
@@ -554,13 +559,22 @@ async function sameFile(a: string, b: string): Promise<boolean> {
  * is checked again once the host exists, for an alias through a symlinked
  * directory that is invisible before the build.
  */
-async function assertOutputIsNotHost(outApk: string, hostApk: string): Promise<void> {
-  if (outApk === hostApk || (await sameFile(outApk, hostApk))) {
-    throw new AndroidRunError(
-      "TJ_ERR_RUN_OUTPUT_COLLISION",
-      `output APK ${outApk} is the input host APK; the host artifact is read-only`
-    );
+async function assertOutputIsNotHost(
+  outApk: string,
+  hostApk: string,
+  { allowMissingHost = false } = {}
+): Promise<void> {
+  if (outApk !== hostApk) {
+    const [out, host] = await Promise.all([statApkIfPresent(outApk), statApkIfPresent(hostApk)]);
+    if (!host && !allowMissingHost) {
+      throw new AndroidRunError("TJ_ERR_RUN_HOST_APK", `host APK not found: ${hostApk}`);
+    }
+    if (!out || !host || out.dev !== host.dev || out.ino !== host.ino) return;
   }
+  throw new AndroidRunError(
+    "TJ_ERR_RUN_OUTPUT_COLLISION",
+    `output APK ${outApk} is the input host APK; the host artifact is read-only`
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -973,7 +987,7 @@ export async function runAndroid(options: AndroidRunOptions): Promise<AndroidRun
     }
     // The host APK is read-only; refuse before it could be built or copied.
     const hostPath = hostApkOption ?? join(hostProject!, HOST_APK_RELATIVE);
-    await assertOutputIsNotHost(outApk, hostPath);
+    await assertOutputIsNotHost(outApk, hostPath, { allowMissingHost: hostProject !== undefined });
     if (hostProject && !toolLocation(join(hostProject, "gradlew"))) {
       const wrapper = join(hostProject, "gradlew");
       const remedy = existsSync(wrapper) ? "it is not executable (run: chmod +x gradlew)" : "not found";
@@ -1023,9 +1037,6 @@ export async function runAndroid(options: AndroidRunOptions): Promise<AndroidRun
 
   // ---- 4. host APK ----------------------------------------------------------
   const hostApk = hostProject ? await buildHostApk(hostProject, log, run) : hostApkOption!;
-  if (!existsSync(hostApk)) {
-    throw new AndroidRunError("TJ_ERR_RUN_HOST_APK", `host APK not found: ${hostApk}`);
-  }
   // The build may have created the file an --out-apk alias points at.
   await assertOutputIsNotHost(outApk, hostApk);
   const identity = await readApkIdentity(run, tools.aapt2, hostApk);
