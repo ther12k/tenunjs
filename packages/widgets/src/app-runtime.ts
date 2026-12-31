@@ -836,10 +836,25 @@ export class ApplicationRuntime {
         // navigate; an automatic transfer must never land on a DIFFERENT
         // route's field that happens to sort after the origin id.
         const originRoute = this.current;
+        const authority = this.sceneAcceptanceActive ? this.acceptedBindings : undefined;
         field.props.onSubmitted?.();
         if (field.props.inputAction === "next" && this.current === originRoute) {
-          this.render();
-          this.transferTextInputFocus(field.props.id);
+          if (authority) {
+            if (this.acceptedBindings !== authority) return;
+            // Next belongs to the submitted scene, not the latest render.
+            // Verify that live layout still has the same successor (the
+            // callback may remove/reorder fields) without publishing it.
+            const target = this.nextEditableField(authority.textFields, field.props.id);
+            if (target) {
+              const live = this.lowerCurrentScreen(() => undefined).textFields;
+              const liveTarget = this.nextEditableField(new Map(live.map((binding) => [binding.props.id, binding])), field.props.id);
+              if (liveTarget?.props.id === target.props.id) this.focusTextInput(liveTarget);
+            }
+          } else {
+            this.render();
+            const target = this.nextEditableField(this.textFields, field.props.id);
+            if (target) this.focusTextInput(target);
+          }
         }
       }
       return;
@@ -905,19 +920,14 @@ export class ApplicationRuntime {
       selection: { base: text.length, extent: text.length }, composing: null };
   }
 
-  /** IME "next": advance to the following editable field in layout order. */
-  private transferTextInputFocus(fromId: string): void {
-    this.assertLive();
-    const ids = [...this.textFields.keys()];
-    const origin = ids.indexOf(fromId);
-    if (origin < 0) return; // the submitted field left the scene during submit
-    for (let cursor = origin + 1; cursor < ids.length; cursor++) {
-      const candidate = this.textFields.get(ids[cursor]!);
-      if (candidate && !candidate.props.readOnly) {
-        this.focusTextInput(candidate);
-        return;
-      }
+  /** IME "next": find the following editable field in layout order. */
+  private nextEditableField(fields: Map<string, TextFieldBinding>, fromId: string): TextFieldBinding | undefined {
+    let afterOrigin = false;
+    for (const field of fields.values()) {
+      if (afterOrigin && !field.props.readOnly) return field;
+      if (field.props.id === fromId) afterOrigin = true;
     }
+    return undefined;
   }
 
   private requireTextInput(identity: TextInputIdentity, checkLive: boolean): TextFieldBinding {

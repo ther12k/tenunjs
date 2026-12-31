@@ -17,8 +17,8 @@ import android.view.accessibility.AccessibilityNodeProvider
  * is the thin framework glue that maps state onto AccessibilityNodeInfo.
  *
  * Host-side generations (ADR-0025): every applied scene commit advances
- * the bridge — stable semantic ids keep their virtual ids across
- * commits, and the host pairs them with its own commit counter.
+ * the bridge — stable semantic controls keep their virtual ids across
+ * commits, but a detectable replacement retires its platform action handle.
  */
 class SemanticsBridgeState {
 
@@ -65,9 +65,10 @@ class SemanticsBridgeState {
 
     /**
      * Advances the bridge to a newly applied commit. Virtual ids are
-     * allocated in emission order; a semantic id KEEPS its id across
-     * commits (focus stability) and retired ids are never reused (a
-     * recycled id would read as "same element" to a screen reader).
+     * allocated in emission order and retired ids are never reused. Android
+     * actions carry only a virtual id, not the scene that exposed it. A
+     * detectably rebound control must get a new id; a text field's ordinary
+     * value/focus updates must not invalidate its action handle.
      */
     fun onSceneCommitted(semantics: SceneSemantics?): CommitDiff {
         val previous = current
@@ -82,9 +83,13 @@ class SemanticsBridgeState {
             return CommitDiff(emptyList(), emptyList(), cleared, previousOrder.isNotEmpty())
         }
         val ordered = semantics.nodes
-        val structureChanged = previousOrder.size != ordered.size ||
+        val reboundIds = ordered.filter { node ->
+            previous[node.id]?.let { wasRebound(it, node) } == true
+        }.mapTo(HashSet()) { it.id }
+        val structureChanged = reboundIds.isNotEmpty() || previousOrder.size != ordered.size ||
             ordered.indices.any { ordered[it].id != previousOrder[it].id }
         val byId = ordered.associateBy { it.id }
+        for (id in reboundIds) virtualIds.remove(id)?.let { retiredIds.add(it) }
         for (node in ordered) {
             if (node.id !in virtualIds) {
                 var candidate = nextVirtualId
@@ -125,6 +130,16 @@ class SemanticsBridgeState {
         return CommitDiff(changed, announcements, focusCleared, structureChanged)
     }
 
+    private fun wasRebound(before: SceneSemantics.Node, after: SceneSemantics.Node): Boolean {
+        val actionable = before.role == "textfield" || after.role == "textfield" ||
+            before.pressTapId != null || before.longPressTapId != null ||
+            after.pressTapId != null || after.longPressTapId != null
+        return actionable && (before.role != after.role || before.label != after.label ||
+            before.hint != after.hint || before.pressTapId != after.pressTapId ||
+            before.longPressTapId != after.longPressTapId || before.disabled != after.disabled ||
+            before.readOnly != after.readOnly)
+    }
+
     companion object {
         /** Virtual ids start above the host view's own root id space. */
         const val FIRST_VIRTUAL_ID = 1
@@ -138,7 +153,7 @@ interface AccessibilityHost {
     val hostView: View
 
     /** Dispatches a semantic action through the ORDINARY tap path. */
-    fun dispatchSemanticAction(action: String, tapId: Int): Boolean
+    fun dispatchSemanticAction(node: SceneSemantics.Node, action: String): Boolean
 
     /**
      * TN-186: replaces an editable field's text through the revisioned
@@ -236,12 +251,10 @@ class TenunAccessibilityProvider(
         if (virtualViewId == HOST_VIEW_ID) return host.hostView.performAccessibilityAction(action, arguments)
         val node = state.nodeByVirtualId(virtualViewId) ?: return false
         return when (action) {
-            AccessibilityNodeInfo.ACTION_CLICK ->
-                node.pressTapId?.let { host.dispatchSemanticAction("tap", it) } ?: false
+            AccessibilityNodeInfo.ACTION_CLICK, AccessibilityNodeInfo.ACTION_FOCUS ->
+                host.dispatchSemanticAction(node, "tap")
             AccessibilityNodeInfo.ACTION_LONG_CLICK ->
-                node.longPressTapId?.let { host.dispatchSemanticAction("long-press", it) } ?: false
-            AccessibilityNodeInfo.ACTION_FOCUS ->
-                node.pressTapId?.let { host.dispatchSemanticAction("tap", it) } ?: false
+                host.dispatchSemanticAction(node, "long-press")
             AccessibilityNodeInfo.ACTION_SET_TEXT -> {
                 val text = arguments
                     ?.getCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE)

@@ -98,6 +98,31 @@ class SceneAccessibilityBridgeTest {
     }
 
     @Test
+    fun staleActionHandlesDoNotResolveAfterAControlIsRebound() {
+        val state = SemanticsBridgeState()
+        val button = node("bounds-derived-id", role = "button", label = "Open A", pressTapId = 0)
+        val field = node("title", role = "textfield", value = "A", pressTapId = 1)
+        state.onSceneCommitted(SceneSemantics(listOf(button, field)))
+        val oldButton = state.virtualIdFor(button.id)!!
+        val oldField = state.virtualIdFor(field.id)!!
+        assertTrue(state.setAccessibilityFocus(oldButton))
+
+        // Same semantic id and tap slot, different control at those bounds.
+        val replacement = button.copy(label = "Open C")
+        val edited = field.copy(value = "typed", focused = true)
+        val changed = state.onSceneCommitted(SceneSemantics(listOf(replacement, edited)))
+        assertTrue(changed.structureChanged)
+        assertTrue(changed.focusCleared)
+        assertNull(state.nodeByVirtualId(oldButton))
+        assertEquals(replacement, state.nodeByVirtualId(state.virtualIdFor(button.id)!!))
+        assertEquals(edited, state.nodeByVirtualId(oldField)) // ordinary edits retain focus/identity
+
+        // A different focus tap must not receive an old ACTION_SET_TEXT.
+        state.onSceneCommitted(SceneSemantics(listOf(replacement, edited.copy(pressTapId = 2))))
+        assertNull(state.nodeByVirtualId(oldField))
+    }
+
+    @Test
     fun childListFollowsSceneOrderAndInvalidatesOnlyOnStructureChanges() {
         val state = SemanticsBridgeState()
         val a = node("a")

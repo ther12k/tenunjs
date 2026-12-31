@@ -331,9 +331,33 @@ class DisplayListTextInputTest {
         }
     }
 
-    private fun touch(view: TenunSurfaceView, action: Int) {
+    @Test
+    fun retiredLegacyConnectionCannotWriteToAnotherFieldInTheSameEngine() {
+        instrumentation.runOnMainSync {
+            val engine = TenunEngine(LEGACY_BUNDLE.toByteArray(Charsets.UTF_8))
+            val view = TenunSurfaceView(instrumentation.targetContext)
+            try {
+                view.engine = engine
+                val title = connection(view)
+                assertTrue(title.setComposingText("title", 1))
+                view.transferFocus("details")
+                assertFalse(title.commitText("wrong field", 1))
+                assertFalse(title.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL)))
+                assertFalse(title.performEditorAction(EditorInfo.IME_ACTION_DONE))
+                assertEquals("title", view.titleField.committedText)
+                assertEquals("", view.detailsField.displayText)
+                assertTrue(connection(view).commitText("details", 1))
+                assertEquals("details", view.detailsField.displayText)
+            } finally {
+                view.engine = null
+                engine.destroy()
+            }
+        }
+    }
+
+    private fun touch(view: TenunSurfaceView, action: Int, y: Float = 30f) {
         val now = SystemClock.uptimeMillis()
-        val event = MotionEvent.obtain(now, now, action, 20f, 30f, 0)
+        val event = MotionEvent.obtain(now, now, action, 20f, y, 0)
         try {
             view.onTouchEvent(event)
         } finally {
@@ -376,6 +400,134 @@ class DisplayListTextInputTest {
             }
         }
     }
+
+    @Test
+    fun releaseAndScrollStayWithTheirDownSceneForBothWireModes() {
+        instrumentation.runOnMainSync {
+            for (versioned in listOf(true, false)) {
+                val engine = TenunEngine(gestureBundle(versioned))
+                val view = TenunSurfaceView(instrumentation.targetContext)
+                try {
+                    view.layout(0, 0, 320, 200)
+                    view.engine = engine
+                    touch(view, MotionEvent.ACTION_DOWN)
+                    command(view, "TEST_REJECT")
+                    touch(view, MotionEvent.ACTION_UP)
+                    assertEquals("1", engine.dispatchActionResult("TEST_HITS"))
+                    touch(view, MotionEvent.ACTION_DOWN)
+                    command(view, "TEST_REPLACE")
+                    touch(view, MotionEvent.ACTION_MOVE, y = -80f)
+                    assertEquals(0f, view.committedSceneForTest().second, 0f)
+                    val provider = view.accessibilityNodeProvider!!
+                    val (_, item) = findNodeByLabel(provider, "Item")
+                    val bounds = android.graphics.Rect()
+                    item.getBoundsInParent(bounds)
+                    assertEquals("stale drag must not move C's reused scroll region", 30, bounds.top)
+                    touch(view, MotionEvent.ACTION_UP)
+                    // Exercise an independent stale release, with no drag.
+                    touch(view, MotionEvent.ACTION_DOWN)
+                    command(view, "TEST_REPLACE")
+                    touch(view, MotionEvent.ACTION_UP)
+                    assertEquals("1", engine.dispatchActionResult("TEST_HITS"))
+                    touch(view, MotionEvent.ACTION_DOWN)
+                    touch(view, MotionEvent.ACTION_UP)
+                    assertEquals("1,4", engine.dispatchActionResult("TEST_HITS"))
+                } finally {
+                    view.engine = null
+                    engine.destroy()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun holdTimerCannotDispatchToAnAcceptedReplacement() {
+        lateinit var engine: TenunEngine
+        lateinit var view: TenunSurfaceView
+        instrumentation.runOnMainSync {
+            engine = TenunEngine(gestureBundle(versioned = true))
+            view = TenunSurfaceView(instrumentation.targetContext)
+            view.layout(0, 0, 320, 200)
+            view.engine = engine
+            touch(view, MotionEvent.ACTION_DOWN)
+            command(view, "TEST_REPLACE")
+        }
+        try {
+            SystemClock.sleep(android.view.ViewConfiguration.getLongPressTimeout().toLong() + 100L)
+            instrumentation.runOnMainSync {
+                touch(view, MotionEvent.ACTION_UP)
+                assertEquals("", engine.dispatchActionResult("TEST_HITS"))
+                touch(view, MotionEvent.ACTION_DOWN)
+            }
+            SystemClock.sleep(android.view.ViewConfiguration.getLongPressTimeout().toLong() + 100L)
+            instrumentation.runOnMainSync {
+                touch(view, MotionEvent.ACTION_UP)
+                assertEquals("2", engine.dispatchActionResult("TEST_HITS")) // fresh hold; UP suppressed
+            }
+        } finally {
+            instrumentation.runOnMainSync {
+                view.engine = null
+                engine.destroy()
+            }
+        }
+    }
+
+    @Test
+    fun cachedAccessibilityActionCannotActivateAReboundControl() {
+        instrumentation.runOnMainSync {
+            val engine = TenunEngine(gestureBundle(versioned = true))
+            val view = TenunSurfaceView(instrumentation.targetContext)
+            try {
+                view.engine = engine
+                val provider = view.accessibilityNodeProvider!!
+                val (oldId, _) = findNodeByLabel(provider, "Action 1")
+                command(view, "TEST_REJECT")
+                assertTrue(provider.performAction(oldId, AccessibilityNodeInfo.ACTION_CLICK, null))
+                assertEquals("1", engine.dispatchActionResult("TEST_HITS"))
+                command(view, "TEST_REPLACE")
+                assertFalse(provider.performAction(oldId, AccessibilityNodeInfo.ACTION_CLICK, null))
+                assertEquals("1", engine.dispatchActionResult("TEST_HITS"))
+                val (newId, _) = findNodeByLabel(provider, "Action 3")
+                assertTrue(provider.performAction(newId, AccessibilityNodeInfo.ACTION_CLICK, null))
+                assertEquals("1,3", engine.dispatchActionResult("TEST_HITS"))
+            } finally {
+                view.engine = null
+                engine.destroy()
+            }
+        }
+    }
+
+    private fun gestureBundle(versioned: Boolean): ByteArray = """
+        (function () {
+          var generation=1, hits=[];
+          function commit(version) {
+            var scene={tenun:'display-list',version:version,designWidth:320,contentHeight:800,
+              ops:[{op:'scroll-region',id:'list',x:0,y:20,w:320,h:100,contentHeight:500,ops:[]}],
+              semantics:{semanticsVersion:1,nodes:[{id:'item',role:'text',label:'Item',hint:'Item',scroll:'list',
+                bounds:{x:10,y:10,w:280,h:64}},{id:'action',role:'button',label:'Action '+generation,
+                hint:'Action '+generation,scroll:'list',bounds:{x:10,y:0,w:280,h:64},
+                actions:[{name:'press',tapId:generation}]}]},
+              taps:['tap','long-press'].map(function(action) {
+                return {x:10,y:0,w:280,h:64,scroll:'list',action:action,payload:{id:generation}};
+              })};
+            if ($versioned) scene.sceneGen=generation;
+            tenun_commit(JSON.stringify(scene));
+          }
+          globalThis.__tenun_dispatch_action=function(action,payloadJson) {
+            var p=JSON.parse(payloadJson || '{}');
+            if (action==='__TENUN_SCENE_RESULT') return JSON.stringify({applied:p.sceneGen===generation});
+            if (action==='TEST_HITS') return hits.join(',');
+            if (action==='TEST_REPLACE' || action==='TEST_REJECT') {
+              generation++; commit(action==='TEST_REPLACE' ? 1 : 999);
+            } else if (action==='tap' || action==='long-press') {
+              if ($versioned && p.sceneGen!==p.id) throw new Error('wrong scene generation');
+              hits.push(p.id);
+            } else throw new Error('unknown action');
+            return '{}';
+          };
+          commit(1);
+        })();
+    """.trimIndent().toByteArray(Charsets.UTF_8)
 
     @Test
     fun windowBlurAcknowledgesItsSceneBeforeNextTapWithoutReopeningEditor() {

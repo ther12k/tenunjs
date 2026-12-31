@@ -321,9 +321,40 @@ class TenunSurfaceViewTest {
     }
 
     @Test
+    fun touchSceneSurvivesRejectionAndExactReplayButNotReplacement() {
+        val holder = SceneHolder()
+        val engine = Any()
+        val a = """{"tenun":"display-list","sceneGen":1,"ops":[]}"""
+        val b = """{"tenun":"display-list","sceneGen":2,"ops":[]}"""
+        val c = """{"tenun":"display-list","sceneGen":3,"ops":[]}"""
+        assertEquals(SceneHolder.Outcome.APPLIED, holder.apply(a, engine))
+        val down = holder.current!!
+        assertEquals(SceneHolder.Outcome.REJECTED, holder.apply(b, engine) { false })
+        assertTrue(holder.ownsScene(engine, down))
+        assertEquals(SceneHolder.Outcome.APPLIED, holder.apply(a, engine) { error("replay must not ack") })
+        assertTrue(holder.ownsScene(engine, down))
+        assertEquals(SceneHolder.Outcome.APPLIED, holder.apply(c, engine))
+        assertFalse(holder.ownsScene(engine, down))
+        assertFalse(holder.ownsScene(Any(), holder.current!!))
+    }
+
+    @Test
+    fun legacyTouchSceneUsesCommitIdentityEvenWhenUnstampedBytesMatch() {
+        val holder = SceneHolder()
+        val engine = Any()
+        val scene = """{"tenun":"display-list","ops":[]}"""
+        assertEquals(SceneHolder.Outcome.APPLIED, holder.apply(scene, engine))
+        val down = holder.current!!
+        assertTrue(holder.ownsScene(engine, down))
+        assertEquals(SceneHolder.Outcome.APPLIED, holder.apply(scene, engine))
+        assertEquals(down, holder.current) // structurally equal is not the same commitment
+        assertFalse(holder.ownsScene(engine, down))
+    }
+
+    @Test
     fun testMalformedSceneGenerationRejectsWholeScene() {
         val holder = SceneHolder()
-        for (bad in listOf("\"41\"", "0", "-1", "1.5")) {
+        for (bad in listOf("\"41\"", "null", "0", "-1", "1.5", "9007199254740992", "1e30")) {
             val scene = """
             {
               "tenun": "display-list", "version": 1, "sceneGen": $bad,
@@ -344,6 +375,19 @@ class TenunSurfaceViewTest {
         """.trimIndent()
         assertEquals(SceneHolder.Outcome.APPLIED, holder.apply(legacy))
         assertNull(holder.current!!.sceneGen)
+    }
+
+    @Test
+    fun generationStampedRootCannotSupersedeDisplayListAsLegacy() {
+        val holder = SceneHolder()
+        val a = """{"tenun":"display-list","sceneGen":1,"ops":[]}"""
+        assertEquals(SceneHolder.Outcome.APPLIED, holder.apply(a))
+        val retained = holder.current
+        for (stamp in listOf("2", "null", "\"2\"")) {
+            val b = """{"sceneGen":$stamp,"root":{"children":[]}}"""
+            assertEquals(SceneHolder.Outcome.REJECTED, holder.apply(b))
+            assertTrue(retained === holder.current)
+        }
     }
 
     @Test

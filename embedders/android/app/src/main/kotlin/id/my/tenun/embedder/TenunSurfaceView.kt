@@ -103,20 +103,17 @@ class SceneHolder {
 
     fun isOwnedBy(candidate: Any): Boolean = current != null && owner === candidate
 
+    fun ownsScene(candidate: Any, scene: DisplayListScene): Boolean =
+        owner === candidate && current === scene
+
     fun apply(sceneJson: String, source: Any? = null, accept: (Long) -> Boolean = { true }): Outcome {
+        // An exact versioned replay neither replaces the scene identity nor
+        // needs a duplicate ack. Legacy bytes carry no such guarantee.
+        if (current?.sceneGen != null && owner === source && committedJson == sceneJson) return Outcome.APPLIED
         return try {
-            val parsed = DisplayListScene.parse(sceneJson)
-            if (parsed == null) {
-                if (DisplayListScene.declaredSceneGen(sceneJson) != null) {
-                    throw SceneContractException("generation-stamped scene is not a display list")
-                }
-                return Outcome.NOT_A_DISPLAY_LIST
-            }
+            val parsed = DisplayListScene.parse(sceneJson) ?: return Outcome.NOT_A_DISPLAY_LIST
             val generation = parsed.sceneGen
-            // Recovery can replay the exact accepted bytes; don't ask the
-            // runtime to apply a duplicate ack. A generation alone is not
-            // an identity, especially across engines.
-            if (generation != null && (owner !== source || committedJson != sceneJson) && !accept(generation)) {
+            if (generation != null && !accept(generation)) {
                 throw SceneContractException("scene generation $generation was not acknowledged")
             }
             current = parsed
@@ -160,8 +157,7 @@ class TenunSurfaceView @JvmOverloads constructor(
             // A platform connection belongs to one engine, even if the next
             // bundle happens to allocate the same numeric session ID.
             endDisplayTextInput(notifyRuntime = false)
-            cancelLongPressTimer()
-            touchOwner = null
+            cancelTouchGesture()
             field = value
             // TN-134: dispatch evidence is per-engine. Without this reset
             // the first-successful-dispatch hook fired once per VIEW
@@ -232,6 +228,7 @@ class TenunSurfaceView @JvmOverloads constructor(
     private var scrollY = 0f
     private var maxScroll = 0f
     private var touchOwner: TenunEngine? = null
+    private var touchScene: DisplayListScene? = null
     private var touchDownX = 0f
     private var touchDownY = 0f
     private var touchLastY = 0f
@@ -477,14 +474,17 @@ class TenunSurfaceView @JvmOverloads constructor(
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         isSurfaceValid = false
+        cancelTouchGesture()
         endDisplayTextInput(notifyRuntime = true)
     }
 
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
         super.onWindowFocusChanged(hasWindowFocus)
         acceptsTextInput = hasWindowFocus
-        if (!hasWindowFocus) endDisplayTextInput(notifyRuntime = true)
-        else sceneHolder.current?.let { adoptDisplayTextInput(it) }
+        if (!hasWindowFocus) {
+            cancelTouchGesture()
+            endDisplayTextInput(notifyRuntime = true)
+        } else sceneHolder.current?.let { adoptDisplayTextInput(it) }
     }
 
     override fun onAttachedToWindow() {
@@ -494,7 +494,7 @@ class TenunSurfaceView @JvmOverloads constructor(
 
     override fun onDetachedFromWindow() {
         acceptsTextInput = false
-        cancelLongPressTimer()
+        cancelTouchGesture()
         endDisplayTextInput(notifyRuntime = true)
         // TN-169: stop evaluating route transitions with the view.
         transitionHandler?.removeCallbacksAndMessages(null)
@@ -506,10 +506,26 @@ class TenunSurfaceView @JvmOverloads constructor(
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (sceneHolder.current != null) return onDisplayListTouch(event)
-        if (sceneHolder.hasRejection) return false
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            cancelTouchGesture()
+            val owner = engine?.takeUnless { it.isDisposed } ?: return false
+            val scene = sceneHolder.current
+            if (scene != null && !sceneHolder.ownsScene(owner, scene)) return false
+            if (scene == null && sceneHolder.hasRejection) return false
+            touchOwner = owner
+            touchScene = scene
+        }
+        val owner = touchOwner ?: return false
+        val scene = touchScene
+        if (!ownsTouch(owner, scene)) {
+            cancelTouchGesture()
+            return false
+        }
+        if (scene != null) return onDisplayListTouch(event, scene)
 
-        if (event.action == MotionEvent.ACTION_UP) {
+        if (event.actionMasked == MotionEvent.ACTION_CANCEL) cancelTouchGesture()
+        if (event.actionMasked == MotionEvent.ACTION_UP) {
+            cancelTouchGesture()
             val x = event.x
             val y = event.y
 
@@ -525,23 +541,30 @@ class TenunSurfaceView @JvmOverloads constructor(
                 return true
             } else if (buttonRect.contains(x, y)) {
                 // Trigger Add Entry action in engine
-                engine?.let { eng ->
-                    val sceneJson = eng.dispatchAction("ADD_ENTRY")
-                    syncFromScene(sceneJson, eng)
-                    redraw()
-                }
+                val sceneJson = owner.dispatchAction("ADD_ENTRY")
+                syncFromScene(sceneJson, owner)
+                redraw()
                 return true
             }
         }
         return true
     }
 
+    private fun ownsTouch(owner: TenunEngine, scene: DisplayListScene?): Boolean {
+        if (engine !== owner || owner.isDisposed) return false
+        return if (scene != null) sceneHolder.ownsScene(owner, scene)
+        else sceneHolder.current == null && !sceneHolder.hasRejection
+    }
+
     fun transferFocus(newField: String) {
         if (activeField != newField) {
             // Commit ongoing composition on previous field before transferring focus
             getActiveFieldState().commit("")
-            legacyInputEngine()?.let { dispatchActiveFieldChange(it) }
+            val owner = legacyInputEngine()
+            owner?.let { dispatchActiveFieldChange(it) }
+            legacyInputGeneration++
             activeField = newField
+            if (owner != null && legacyInputEngine() === owner) inputMethodManager()?.restartInput(this)
         }
     }
 
@@ -750,6 +773,7 @@ class TenunSurfaceView @JvmOverloads constructor(
             SceneHolder.Outcome.APPLIED -> {
                 if (transitionSource == null) legacyInputGeneration++
                 val applied = sceneHolder.current!!
+                if (applied !== transitionSource) cancelTouchGesture()
                 // TN-183: the scroll extent follows the commit, not the
                 // first draw — a laid-out-but-not-yet-drawn view clamps
                 // touch scrolls and transition snapshots against the new
@@ -759,7 +783,7 @@ class TenunSurfaceView @JvmOverloads constructor(
                 // previously settled scene on the animation thread; the
                 // follow-up redraw defers to the in-flight transition.
                 val spec = applied.transition
-                if (spec != null && transitionSource != null) {
+                if (spec != null && transitionSource != null && applied !== transitionSource) {
                     beginRouteTransition(transitionSource, applied, spec)
                 }
                 if (adoptTextInput) adoptDisplayTextInput(applied, editResponse)
@@ -790,6 +814,7 @@ class TenunSurfaceView @JvmOverloads constructor(
             val root = JSONObject(sceneJson)
             val children = root.optJSONObject("root")?.optJSONArray("children") ?: return false
             if (sceneHolder.current != null || sceneHolder.hasRejection) {
+                cancelTouchGesture()
                 endDisplayTextInput(notifyRuntime = false)
             }
             sceneHolder.clear()
@@ -1185,8 +1210,7 @@ class TenunSurfaceView @JvmOverloads constructor(
     /** TN-161: the region under a touch point, or null for whole-scene scroll. */
     private var activeScrollRegion: DisplayListScene.Op.ScrollRegionOp? = null
 
-    private fun scrollRegionUnder(x: Float, y: Float): DisplayListScene.Op.ScrollRegionOp? {
-        val dl = sceneHolder.current ?: return null
+    private fun scrollRegionUnder(dl: DisplayListScene, x: Float, y: Float): DisplayListScene.Op.ScrollRegionOp? {
         val designX = x / dlScale
         val viewportY = y / dlScale
         var hit: DisplayListScene.Op.ScrollRegionOp? = null
@@ -1215,20 +1239,17 @@ class TenunSurfaceView @JvmOverloads constructor(
         }
     }
 
-    private fun onDisplayListTouch(event: MotionEvent): Boolean {
-        val owner = displaySceneEngine() ?: return false
-        if (event.action != MotionEvent.ACTION_DOWN && touchOwner !== owner) return false
-        when (event.action) {
+    private fun onDisplayListTouch(event: MotionEvent, scene: DisplayListScene): Boolean {
+        when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                touchOwner = owner
                 touchDownX = event.x
                 touchDownY = event.y
                 touchLastY = event.y
                 isScrolling = false
                 longPressFired = false
                 // TN-161: the region under the DOWN point owns this gesture.
-                activeScrollRegion = scrollRegionUnder(event.x, event.y)
-                scheduleLongPress(event.x, event.y)
+                activeScrollRegion = scrollRegionUnder(scene, event.x, event.y)
+                scheduleLongPress(scene, event.x, event.y)
             }
             MotionEvent.ACTION_MOVE -> {
                 val dy = touchLastY - event.y
@@ -1249,31 +1270,23 @@ class TenunSurfaceView @JvmOverloads constructor(
                 }
             }
             MotionEvent.ACTION_UP -> {
-                touchOwner = null
-                cancelLongPressTimer()
-                if (!isScrolling && !longPressFired) {
-                    dispatchRegionHit(event.x, event.y, action = "tap")
-                }
-                longPressFired = false
+                val tap = !isScrolling && !longPressFired
+                cancelTouchGesture()
+                if (tap) dispatchRegionHit(scene, event.x, event.y, action = "tap")
             }
-            MotionEvent.ACTION_CANCEL -> {
-                touchOwner = null
-                cancelLongPressTimer()
-                longPressFired = false
-            }
+            MotionEvent.ACTION_CANCEL -> cancelTouchGesture()
         }
         return true
     }
 
-    private fun scheduleLongPress(downX: Float, downY: Float) {
-        cancelLongPressTimer()
+    private fun scheduleLongPress(scene: DisplayListScene, downX: Float, downY: Float) {
         val runnable = Runnable {
             longPressRunnable = null
-            // The wait ends silently if the press became a scroll; a
-            // long-press that fires suppresses this press's tap.
-            if (!isScrolling && dispatchRegionHit(downX, downY, action = "long-press")) {
-                longPressFired = true
-            }
+            val owner = touchOwner ?: return@Runnable
+            // A replacement retires the press, including its delayed hold.
+            if (!isScrolling && touchScene === scene && ownsTouch(owner, scene) &&
+                dispatchRegionHit(scene, downX, downY, action = "long-press") && touchScene === scene
+            ) longPressFired = true
         }
         longPressRunnable = runnable
         mainHandler.postDelayed(runnable, longPressTimeoutMs)
@@ -1284,13 +1297,18 @@ class TenunSurfaceView @JvmOverloads constructor(
         longPressRunnable = null
     }
 
-    /**
-     * Hit-tests the DOWN/UP point against the CURRENT committed scene
-     * and dispatches the topmost region carrying [action]. Returns
-     * whether a region was found and dispatched.
-     */
-    private fun dispatchRegionHit(x: Float, y: Float, action: String): Boolean {
-        val dl = sceneHolder.current ?: return false
+    private fun cancelTouchGesture() {
+        cancelLongPressTimer()
+        touchOwner = null
+        touchScene = null
+        activeScrollRegion = null
+        isScrolling = false
+        longPressFired = false
+    }
+
+    /** Hit-test the press's scene, not the scene a later commit may display. */
+    private fun dispatchRegionHit(dl: DisplayListScene, x: Float, y: Float, action: String): Boolean {
+        if (sceneHolder.current !== dl || displaySceneEngine() == null) return false
         val designX = x / dlScale
         val viewportY = y / dlScale
         // Hit regions mirror the paint anchors: fixed taps live above the
@@ -1320,8 +1338,8 @@ class TenunSurfaceView @JvmOverloads constructor(
             contentX >= tap.x && contentX <= tap.x + tap.w &&
                 contentY >= tap.y && contentY <= tap.y + tap.h
         }
-        if (hit == null || displaySceneEngine() == null) return false
-        dispatchSceneAction(hit.action, hit.payloadJson)
+        if (hit == null) return false
+        dispatchSceneAction(dl, hit.action, hit.payloadJson)
         // Matching a region consumes the gesture even if its handler throws.
         // In particular, a failed long-press must not become a tap on release.
         return true
@@ -1348,9 +1366,9 @@ class TenunSurfaceView @JvmOverloads constructor(
      * semantic ACTION_CLICK dispatches the identical "tap"/"long-press"
      * a finger does (ADR-0025 rule 3).
      */
-    private fun dispatchSceneAction(action: String, payloadJson: String?): Boolean {
-        val eng = displaySceneEngine() ?: return false
-        val payload = taggedPayload(payloadJson, sceneHolder.current?.sceneGen)
+    private fun dispatchSceneAction(scene: DisplayListScene, action: String, payloadJson: String?): Boolean {
+        val eng = displaySceneEngine()?.takeIf { sceneHolder.ownsScene(it, scene) } ?: return false
+        val payload = taggedPayload(payloadJson, scene.sceneGen)
         // A failed handler keeps the last committed scene and cannot satisfy
         // the OTA trial's dispatch criterion, regardless of input source.
         if (eng.dispatchActionResult(action, payload) == null || engine !== eng) return false
@@ -1358,6 +1376,8 @@ class TenunSurfaceView @JvmOverloads constructor(
         // the dispatch return value is engine state.
         syncFromEngine(eng)
         redraw()
+        // Trial evidence still records handler success, not acceptance of
+        // the resulting scene. OTA confirmation policy is a separate slice.
         if (!dispatchedOnce) {
             dispatchedOnce = true
             onFirstSuccessfulDispatch?.invoke()
@@ -1392,28 +1412,27 @@ class TenunSurfaceView @JvmOverloads constructor(
     private val accessibilityHost = object : AccessibilityHost {
         override val hostView: TenunSurfaceView get() = this@TenunSurfaceView
 
-        override fun dispatchSemanticAction(action: String, tapId: Int): Boolean {
-            // TalkBack activation ≡ touch activation: same verb, same
-            // payload, same dispatch path, same commit/sync.
-            return dispatchSceneAction(action, "{\"id\":$tapId}")
+        private fun sceneFor(node: SceneSemantics.Node): DisplayListScene? =
+            sceneHolder.current?.takeIf { scene -> scene.semantics?.nodes?.any { it === node } == true }
+
+        override fun dispatchSemanticAction(node: SceneSemantics.Node, action: String): Boolean {
+            val scene = sceneFor(node) ?: return false
+            if (node.disabled) return false
+            val tapId = (if (action == "long-press") node.longPressTapId else node.pressTapId) ?: return false
+            // Use the generation that supplied this node and its tap id.
+            return dispatchSceneAction(scene, action, "{\"id\":$tapId}")
         }
 
         override fun setSemanticText(node: SceneSemantics.Node, text: String): Boolean {
-            // Legacy (non display-list) scenes have no revisioned text
-            // contract — refuse rather than half-support.
-            if (sceneHolder.current == null) return false
-            if (node.role != "textfield" || node.readOnly || node.disabled) return false
-            // No live session on this field yet: focus it through the SAME
-            // tap a TalkBack activation runs (ADR-0025 rule 3). The commit
-            // adopts the session synchronously (adoptDisplayTextInput runs
-            // inside dispatchSceneAction's syncFromScene).
-            if (textInputSession.current?.id != node.id) {
-                val tapId = node.pressTapId ?: return false
-                if (!dispatchSceneAction("tap", "{\"id\":$tapId}")) return false
-            }
+            if (sceneFor(node) == null || node.role != "textfield" || node.readOnly || node.disabled) return false
             val owner = displaySceneEngine() ?: return false
-            // The focus tap must have adopted THIS field's session.
-            if (textInputSession.current?.id != node.id) return false
+            val virtualId = semanticsBridgeState.virtualIdFor(node.id) ?: return false
+            // Focus via the ordinary tap, then require the same semantic
+            // control and engine to have adopted the editing session.
+            if (textInputSession.current?.id != node.id && !dispatchSemanticAction(node, "tap")) return false
+            if (displaySceneEngine() !== owner || semanticsBridgeState.virtualIdFor(node.id) != virtualId ||
+                textInputSession.current?.id != node.id
+            ) return false
             val token = textInputSession.token() ?: return false
             // ACTION_SET_TEXT is a full replacement by Android contract:
             // selection collapses to the end and no composition survives.

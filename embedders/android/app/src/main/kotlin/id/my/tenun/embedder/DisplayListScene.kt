@@ -334,7 +334,10 @@ data class DisplayListScene(
             return try {
                 val root = JSONObject(sceneJson)
                 isDisplayList = root.optString("tenun") == "display-list"
-                if (!isDisplayList) return null
+                if (!isDisplayList) {
+                    if (root.has("sceneGen")) throw SceneContractException("generation-stamped scene is not a display list")
+                    return null
+                }
                 if (!root.has("ops")) {
                     throw SceneContractException("display-list scene is missing ops")
                 }
@@ -402,12 +405,12 @@ data class DisplayListScene(
          * can never claim an identity the host cannot acknowledge.
          */
         private fun parseSceneGen(root: JSONObject): Long? {
-            if (!root.has("sceneGen") || root.isNull("sceneGen")) return null
+            if (!root.has("sceneGen")) return null
             val value = root.opt("sceneGen") as? Number
-                ?: throw SceneContractException("scene.sceneGen must be a positive integer")
+                ?: throw SceneContractException("scene.sceneGen must be a positive safe integer")
             val gen = value.toLong()
-            if (gen <= 0 || value.toDouble() != gen.toDouble()) {
-                throw SceneContractException("scene.sceneGen must be a positive integer")
+            if (gen !in 1L..9_007_199_254_740_991L || value.toDouble() != gen.toDouble()) {
+                throw SceneContractException("scene.sceneGen must be a positive safe integer")
             }
             return gen
         }

@@ -125,9 +125,15 @@ describe("P1-01 scene generation ownership", () => {
     expect(() =>
       h.handoff.dispatch("TAP", JSON.stringify({ id: h.tapId(), sceneGen: genB })),
     ).toThrow();
-    expect(() =>
-      h.handoff.dispatch("TAP", JSON.stringify({ id: h.tapId(), sceneGen: 9999 })),
-    ).toThrow();
+    expect(JSON.parse(h.ack(9999, "accepted")).applied).toBe(false);
+    for (const sceneGen of [9999, null, `${genA}`, 0, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(() => h.handoff.dispatch("TAP", JSON.stringify({ id: h.tapId(), sceneGen })))
+        .toThrow("not the accepted live generation");
+      if (sceneGen !== 9999) {
+        expect(() => h.handoff.dispatch("__TENUN_SCENE_RESULT", JSON.stringify({ sceneGen, status: "accepted" })))
+          .toThrow("__TENUN_SCENE_RESULT requires");
+      }
+    }
     expect(h.state().a).toBe(0);
     expect(h.state().b).toBe(0);
   });
@@ -158,6 +164,20 @@ describe("P1-01 scene generation ownership", () => {
     expect(() =>
       h.handoff.dispatch("TAP", JSON.stringify({ id: h.tapId(), sceneGen: genA })),
     ).toThrow();
+  });
+
+  test("an evicted pending generation cannot replace the accepted one", () => {
+    const h = harness();
+    const accepted = h.lastGen();
+    h.ack(accepted, "accepted");
+    h.app.push("flip", "B");
+    const oldest = h.lastGen();
+    for (let i = 0; i < 8; i++) h.app.push("flip", i % 2 === 0 ? "C" : "B");
+    expect(h.app.acceptScene(oldest).applied).toBe(false);
+    expect(JSON.parse(h.ack(oldest, "accepted")).applied).toBe(false);
+    expect(h.app.acceptedSceneGen()).toBe(accepted);
+    h.handoff.dispatch("TAP", JSON.stringify({ id: h.tapId(), sceneGen: accepted }));
+    expect(h.state().a).toBe(1);
   });
 
   test("rejecting newer B leaves older A pending in both the handoff and runtime", () => {
@@ -202,18 +222,19 @@ describe("P1-01 scene generation ownership", () => {
 
 function editorFixture(headless = false) {
   const state = { mode: "A", value: "initial", readOnly: false, visible: true,
-    keyboardType: "text" as TextKeyboardType, inputAction: "done" as TextInputAction };
+    keyboardType: "text" as TextKeyboardType, inputAction: "done" as TextInputAction, follower: "" };
   const edits: string[] = [];
   const submits: string[] = [];
   const main = defineScreen({
     name: "Main", initialState: () => state, actions: {},
     view: () => {
       const { mode, value, readOnly, keyboardType, inputAction } = state;
-      return state.visible ? jsx(TextField, {
+      return state.visible ? jsxs(Column, { children: [jsx(TextField, {
         id: "title", value, readOnly, keyboardType, inputAction,
         onChanged: (text: string) => { edits.push(mode); state.value = text; },
         onSubmitted: () => submits.push(mode),
-      }) : jsx(Text, { children: "No editor" });
+      }), state.follower ? jsx(TextField, { id: state.follower, value: "follower", onChanged: () => undefined }) : null] })
+        : jsx(Text, { children: "No editor" });
     },
   });
   const app = new ApplicationRuntime({ screens: { main }, initial: "main", theme });
@@ -262,6 +283,34 @@ describe("accepted text scene ownership", () => {
     f.ack(f.scene(), "rejected");
     f.send("TEXT_SUBMIT", f.identity(c));
     expect(f.submits).toEqual(["B"]); // C captured mode B, not the later, rejected D
+  });
+
+  test("IME Next transfers to the live successor when it matches the accepted scene", () => {
+    const f = editorFixture();
+    f.state.inputAction = "next";
+    f.state.follower = "accepted-follower";
+    f.app.setLocale("id-ID");
+    const a = f.focus();
+    f.send("TEXT_SUBMIT", f.identity(a));
+    expect(f.submits).toEqual(["A"]);
+    expect(f.scene().ops.find((op) => op.op === "text-input" && op.focused)).toMatchObject({ id: "accepted-follower" });
+  });
+
+  test("IME Next cannot transfer focus to a field visible only in a rejected scene", () => {
+    const f = editorFixture();
+    f.state.inputAction = "next";
+    f.state.follower = "accepted-follower";
+    f.app.setLocale("id-ID");
+    const a = f.focus();
+    f.state.mode = "B";
+    f.state.follower = "rejected-follower";
+    f.app.setLocale("en-US");
+    const b = f.scene();
+    f.ack(b, "rejected");
+    expect(() => f.send("TEXT_BLUR", f.identity(b))).toThrow("STALE_TEXT_SESSION");
+    f.send("TEXT_SUBMIT", f.identity(a));
+    expect(f.submits).toEqual(["A"]);
+    expect(f.scene().ops.filter((op) => op.op === "text-input" && op.focused)).toEqual([]);
   });
 
   test.each(["keyboardType", "returnAction"] as const)(
