@@ -102,7 +102,7 @@ status: accepted
 | 05-delivery/risk-register.md | 65dbf43285abc603f65dbd8a15bdc8bbcb63d414626ff7de8e0fe33cd3375219 |
 | 05-delivery/roadmap.md | 4b0defde7c21a01f0c48d0657d7293af971272e1233fea65be1cbf79085aa34d |
 | 05-delivery/traceability.md | 4401e835716fe6581d452a81bc089269a4f45114fa35743e41e479cba715250c |
-| 06-issues/index.md | df24857330291b2cb3fcc99b3422940df2ff7879189bffb1ce0b323d420fb94a |
+| 06-issues/index.md | 8e7b71de4e204e9c73b77e67b9f5259a7a1f4cf1abc5171e47edce8939c936f4 |
 | 06-issues/m0-index.md | bba40918bb603b716de6e131ff843d7d0f23cbc31556e021280b0593c6bac595 |
 | 06-issues/m1-index.md | 1beddebb18838eabc2104a13103fbb19a5ace129b2f4327f784cd548ea26af5f |
 | 06-issues/m2-index.md | 83e519f386b97296d39f3d58560e02ba8ebe7207ecd6898230383614d19a4321 |
@@ -315,6 +315,10 @@ status: accepted
 | 06-issues/tn-202-linux-embedder.md | 0e057fcb6de173986877d009a16f112f7189fe36ed4695fdeb647e76f9fb18ed |
 | 06-issues/tn-203-android-accessibility-tree-and-tap-crash.md | 0e0ba17fd527d3631c83ce0fb6659bae903adf84ac59a6ab693c36d1a412a9d4 |
 | 06-issues/tn-204-tenun-run-android-command-and-cli-executable.md | 4d184dc122dbb751443f79a564451d9b2c998d4c7336a61c9aad500faf40ed91 |
+| 06-issues/tn-205-required-action-payload.md | 3acfaad7783734a64100c1ce70f06015045430fd16af29c3c4442771c7c076eb |
+| 06-issues/tn-206-bounded-row-shrink.md | 9c7cc438e214c15cfc3d1eb88a0141d4cd11597bfda97e01494f93838f30e9c7 |
+| 06-issues/tn-207-nullable-function-widgets.md | 1ff70db1969bb9d3fdcd8502a35404f8ec77ba3d18d75ee47c20c4b3783ea501 |
+| 06-issues/tn-208-snapshot-isolation.md | f8d79cd8ed9a6dc141d82fe2eb82c6cd7ec5a8bfc734534131bc00db3e9225ae |
 | 07-agent/agent-execution-protocol.md | 2cab647a3c3b0e30bd8219845c7cbd0d63a6406786c2f35a9d5a94f3319f2b22 |
 | 07-agent/evidence-packet-template.md | fae643c417903e52b95b8850e790f2b976960de3109652deaf6501a824580741 |
 | 07-agent/multi-agent-coordination.md | 756564f12a87a4737d72c4f8c1798e2e0dcb8aea616334cc3973eeba17838cb7 |
