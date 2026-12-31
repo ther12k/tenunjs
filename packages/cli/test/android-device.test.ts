@@ -536,6 +536,70 @@ describe("tenun run android — the device stages, scripted", () => {
     }, 120_000);
   }
 
+  for (const filename of ["tenun-entry.generated.ts", HOST_ASSET_NAME]) {
+    test(`${filename} cannot alias a host APK that has not been built`, async () => {
+      const fixture = await deviceFixture();
+      const { root, cleanup } = await makeProject();
+      try {
+        const hostProject = join(root, "embedder");
+        const hostDir = join(hostProject, "app", "build", "outputs", "apk", "debug");
+        await mkdir(hostDir, { recursive: true });
+        const gradlew = join(hostProject, "gradlew");
+        await writeFile(gradlew, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+        const outDir = join(root, "dist", "android");
+        await mkdir(outDir, { recursive: true });
+        const alias = join(outDir, filename);
+        await symlink(hostDir, join(root, "host-output"));
+        await symlink("../../host-output/app-debug.apk", alias);
+
+        const device = fakeDevice(fixture.tools);
+        const error = await runAndroid({ ...optionsFor(root, fixture, device.runner), hostApk: undefined, hostProject })
+          .catch((cause: unknown) => cause);
+        expect(await readdir(hostDir)).toEqual([]);
+        expect(error).toMatchObject({ code: "TJ_ERR_RUN_OUTPUT_COLLISION", message: expect.stringContaining(alias) });
+        expect(await readdir(outDir)).toEqual([filename]);
+        expect(device.trace()).not.toContain("bun build");
+      } finally {
+        await cleanup();
+        await fixture.cleanup();
+      }
+    }, 120_000);
+  }
+
+  test("a host and bundle alias that appear as Bun starts cannot redirect generated writes", async () => {
+    const fixture = await deviceFixture();
+    const { root, cleanup } = await makeProject();
+    try {
+      const hostProject = join(root, "embedder");
+      const hostDir = join(hostProject, "app", "build", "outputs", "apk", "debug");
+      const hostApk = join(hostDir, "app-debug.apk");
+      await mkdir(hostDir, { recursive: true });
+      const gradlew = join(hostProject, "gradlew");
+      await writeFile(gradlew, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      const outDir = join(root, "dist", "android");
+      const bundlePath = join(outDir, HOST_ASSET_NAME);
+      const device = fakeDevice(fixture.tools);
+      const runner: Runner = {
+        async run(command, args, options) {
+          if (command === process.execPath) {
+            await writeFile(hostApk, "new-host-bytes");
+            await symlink(hostApk, bundlePath);
+          }
+          return device.runner.run(command, args, options);
+        },
+      };
+      const error = await runAndroid({ ...optionsFor(root, fixture, runner), hostApk: undefined, hostProject })
+        .catch((cause: unknown) => cause);
+      expect(await readFile(hostApk, "utf8")).toBe("new-host-bytes");
+      expect(error).toMatchObject({ code: "TJ_ERR_RUN_OUTPUT_COLLISION", message: expect.stringContaining(HOST_ASSET_NAME) });
+      expect(device.trace()).toEqual(["adb get-state", "bun build"]);
+      expect(await scratchLeft(outDir)).toEqual([]);
+    } finally {
+      await cleanup();
+      await fixture.cleanup();
+    }
+  }, 120_000);
+
   test("preflight fails closed when the output file identity cannot be checked", async () => {
     const fixture = await deviceFixture();
     const { root, cleanup } = await makeProject();
@@ -702,7 +766,7 @@ describe("tenun run android — the device stages, scripted", () => {
     }
   }, 120_000);
 
-  test("an --out-apk alias of the host output through a symlinked directory is refused once the build creates it", async () => {
+  test("an --out-apk alias created by Gradle is refused after the build", async () => {
     const fixture = await deviceFixture();
     const { root, cleanup } = await makeProject();
     const previousSdk = process.env.ANDROID_HOME;
@@ -715,15 +779,12 @@ describe("tenun run android — the device stages, scripted", () => {
       const gradlew = join(embedder, "gradlew");
       await writeFile(gradlew, "#!/bin/sh\nexit 0\n");
       await chmod(gradlew, 0o755);
-      // Neither the output directory nor the host exists yet, so the alias only
-      // resolves once Gradle has created the output.
       const aliasDir = join(root, "host-output-alias");
-      await symlink(outputDir, aliasDir);
-
       const device = fakeDevice(fixture.tools, async (call) => {
         if (call.command !== gradlew) return undefined;
         await mkdir(outputDir, { recursive: true });
         await writeFile(builtHost, "host-bytes");
+        await symlink(outputDir, aliasDir);
         return { ...OK, stdout: "", stderr: "" };
       });
       const options = { ...optionsFor(root, fixture, device.runner), hostApk: undefined, hostProject: embedder };

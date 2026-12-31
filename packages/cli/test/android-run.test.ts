@@ -127,6 +127,8 @@ describe("tenun run android — bundle smoke contract", () => {
       expect(result.bundleSha256).toMatch(/^[0-9a-f]{64}$/);
       expect(result.installed).toBe(false);
       expect(result.launched).toBe(false);
+      const repeated = await runAndroid({ projectRoot: root, entry: "src/main.tsx", bundleOnly: true, log: () => {} });
+      expect(repeated.bundleSha256).toBe(result.bundleSha256);
     } finally {
       await cleanup();
     }
