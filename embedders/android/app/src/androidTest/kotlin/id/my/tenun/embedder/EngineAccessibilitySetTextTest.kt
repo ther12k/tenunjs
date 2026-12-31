@@ -1,6 +1,7 @@
 package id.my.tenun.embedder
 
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -30,7 +31,7 @@ class EngineAccessibilitySetTextTest {
 
     private val bundle = """
         (function () {
-          var nextSession = 1;
+          var nextSession = 1, routeEpoch = 1;
           var input = {op:'text-input', id:'title', x:10, y:20, w:280, h:64,
             text:'', selection:{base:0,extent:0}, composing:null,
             focused:false, sessionId:0, revision:0, keyboardType:'text',
@@ -39,12 +40,12 @@ class EngineAccessibilitySetTextTest {
             text:'keep', selection:{base:4,extent:4}, composing:null,
             focused:false, sessionId:0, revision:0, keyboardType:'text',
             returnAction:'done', readOnly:true, label:'Notes'};
-          function commit() {
-            tenun_commit(JSON.stringify({tenun:'display-list', version:1,
+          function commit(durationMs) {
+            var scene={tenun:'display-list', version:1,
               designWidth:320, contentHeight:480, background:'#101014',
               ops:[input, notes],
               taps:[{x:10,y:20,w:280,h:64,action:'tap',payload:{id:0}}],
-              semantics:{semanticsVersion:1, nodes:[
+              semantics:{semanticsVersion:1, ownerId:'editor#'+routeEpoch, nodes:[
                 {id:'title', role:'textfield', label:'Title', value:input.text,
                  state:{focused:input.focused, readOnly:input.readOnly},
                  bounds:{x:10,y:20,w:280,h:64},
@@ -52,12 +53,17 @@ class EngineAccessibilitySetTextTest {
                 {id:'notes', role:'textfield', label:'Notes', value:notes.text,
                  state:{focused:false, readOnly:true},
                  bounds:{x:10,y:100,w:280,h:64}}
-              ]}}));
+              ]}};
+            if (durationMs) scene.transition={kind:'slide',direction:'forward',durationMs:durationMs};
+            tenun_commit(JSON.stringify(scene));
           }
           globalThis.__tenun_dispatch_action = function (action, payloadJson) {
             var p = JSON.parse(payloadJson || '{}');
             var a = action.toLowerCase();
-            if (a === 'tap' && p.id === 0) {
+            if (action === 'TEST_NEXT_ROUTE') {
+              routeEpoch++;
+              input.focused=false; input.sessionId=0; input.revision=0; input.composing=null;
+            } else if (a === 'tap' && p.id === 0) {
               if (input.readOnly) throw new Error('read-only field');
               if (!input.focused) { input.focused=true; input.sessionId=++nextSession; input.revision=0; }
             } else if (action === 'TEXT_EDIT') {
@@ -68,7 +74,8 @@ class EngineAccessibilitySetTextTest {
             } else if (action === 'TEXT_BLUR' || action === 'TEXT_SUBMIT') {
               if (input.focused) { input.focused=false; input.sessionId=0; input.revision=0; input.composing=null; }
             } else throw new Error('unknown action ' + action);
-            commit(); return JSON.stringify({route:'a11y-set-text'});
+            commit(action === 'TEST_NEXT_ROUTE' ? p.durationMs : null);
+            return JSON.stringify({route:'a11y-set-text'});
           };
           commit();
         })();
@@ -133,6 +140,72 @@ class EngineAccessibilitySetTextTest {
                 assertTrue(provider.performAction(nodeId, AccessibilityNodeInfo.ACTION_SET_TEXT, setTextArguments("")))
                 assertEquals("", descriptorOf(view, "title").text)
             } finally {
+                view.engine = null
+                engine.destroy()
+            }
+        }
+    }
+
+    @Test
+    fun setTextCannotFocusAnIdenticalFieldOnAnotherRoute() {
+        instrumentation.runOnMainSync {
+            val engine = TenunEngine(bundle.toByteArray(Charsets.UTF_8))
+            val view = TenunSurfaceView(instrumentation.targetContext)
+            try {
+                view.engine = engine
+                val provider = view.accessibilityNodeProvider!!
+                val (stale, _) = findNodeByLabel(provider, "Title")
+                val before = view.committedSceneForTest().first!!.semantics!!.nodes
+                assertNotNull(engine.dispatchActionResult("TEST_NEXT_ROUTE"))
+                view.syncFromEngine(engine)
+                assertEquals(before, view.committedSceneForTest().first!!.semantics!!.nodes)
+                assertFalse(provider.performAction(stale, AccessibilityNodeInfo.ACTION_FOCUS, null))
+                assertFalse(provider.performAction(stale, AccessibilityNodeInfo.ACTION_SET_TEXT, setTextArguments("wrong route")))
+                assertFalse(descriptorOf(view, "title").focused)
+                assertEquals("", descriptorOf(view, "title").text)
+                val (current, _) = findNodeByLabel(provider, "Title")
+                assertTrue(provider.performAction(current, AccessibilityNodeInfo.ACTION_SET_TEXT, setTextArguments("right route")))
+                assertEquals("right route", descriptorOf(view, "title").text)
+                assertTrue(provider.performAction(current, AccessibilityNodeInfo.ACTION_SET_TEXT, setTextArguments("same field")))
+                assertEquals("same field", descriptorOf(view, "title").text)
+            } finally {
+                view.engine = null
+                engine.destroy()
+            }
+        }
+    }
+
+    @Test
+    fun setTextCannotFocusAnIncomingFieldUntilItsTransitionSettles() {
+        lateinit var engine: TenunEngine
+        lateinit var view: TenunSurfaceView
+        var incomingId = 0
+        instrumentation.runOnMainSync {
+            engine = TenunEngine(bundle.toByteArray(Charsets.UTF_8))
+            view = TenunSurfaceView(instrumentation.targetContext)
+            view.engine = engine
+        }
+        try {
+            instrumentation.runOnMainSync {
+                assertNotNull(engine.dispatchActionResult("TEST_NEXT_ROUTE", """{"durationMs":1000}"""))
+                view.syncFromEngine(engine)
+                assertTrue(view.isTransitionActiveForTest)
+                val provider = view.accessibilityNodeProvider!!
+                incomingId = findNodeByLabel(provider, "Title").first
+                assertFalse(provider.performAction(incomingId, AccessibilityNodeInfo.ACTION_SET_TEXT, setTextArguments("too soon")))
+                assertFalse(descriptorOf(view, "title").focused)
+                assertEquals("", descriptorOf(view, "title").text)
+            }
+            val deadline = SystemClock.uptimeMillis() + 4_000L
+            while (view.isTransitionActiveForTest && SystemClock.uptimeMillis() < deadline) SystemClock.sleep(20)
+            instrumentation.runOnMainSync {
+                assertFalse(view.isTransitionActiveForTest)
+                assertTrue(view.accessibilityNodeProvider!!.performAction(
+                    incomingId, AccessibilityNodeInfo.ACTION_SET_TEXT, setTextArguments("settled")))
+                assertEquals("settled", descriptorOf(view, "title").text)
+            }
+        } finally {
+            instrumentation.runOnMainSync {
                 view.engine = null
                 engine.destroy()
             }

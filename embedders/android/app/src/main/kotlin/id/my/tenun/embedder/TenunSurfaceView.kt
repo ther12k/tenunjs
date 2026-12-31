@@ -87,7 +87,7 @@ class EditableFieldState {
  * the view renders an incompatible-bundle state rather than falling back
  * to the unrelated legacy notes screen.
  */
-class SceneHolder {
+class SceneHolder(private val beforeReplace: () -> Unit = {}) {
     var current: DisplayListScene? = null
         private set
     private var owner: Any? = null
@@ -116,6 +116,9 @@ class SceneHolder {
             if (generation != null && !accept(generation)) {
                 throw SceneContractException("scene generation $generation was not acknowledged")
             }
+            // The outgoing painter can run while JS acknowledges a candidate,
+            // but it must stop before this new scene becomes authoritative.
+            beforeReplace()
             current = parsed
             owner = source
             committedJson = sceneJson
@@ -158,6 +161,7 @@ class TenunSurfaceView @JvmOverloads constructor(
             // bundle happens to allocate the same numeric session ID.
             endDisplayTextInput(notifyRuntime = false)
             cancelTouchGesture()
+            clearRouteTransition()
             field = value
             // TN-134: dispatch evidence is per-engine. Without this reset
             // the first-successful-dispatch hook fired once per VIEW
@@ -223,12 +227,16 @@ class TenunSurfaceView @JvmOverloads constructor(
 
     // Display-list scene (gallery device bundle), committed atomically via
     // [SceneHolder]. Null while the legacy notes scene drives the view.
-    private val sceneHolder = SceneHolder()
+    private val sceneHolder = SceneHolder {
+        cancelTouchGesture()
+        clearRouteTransition()
+    }
     private var dlScale = 1f
     private var scrollY = 0f
     private var maxScroll = 0f
     private var touchOwner: TenunEngine? = null
     private var touchScene: DisplayListScene? = null
+    private var touchPointerId = -1
     private var touchDownX = 0f
     private var touchDownY = 0f
     private var touchLastY = 0f
@@ -252,7 +260,7 @@ class TenunSurfaceView @JvmOverloads constructor(
     var onFirstSuccessfulDispatch: (() -> Unit)? = null
     private var dispatchedOnce = false
 
-    private var isSurfaceValid = false
+    @Volatile private var isSurfaceValid = false
 
     // TN-158 viewport delivery: true once the running bundle has adopted
     // host bounds via a successful VIEWPORT dispatch. Bundles without that
@@ -497,8 +505,8 @@ class TenunSurfaceView @JvmOverloads constructor(
         cancelTouchGesture()
         endDisplayTextInput(notifyRuntime = true)
         // TN-169: stop evaluating route transitions with the view.
-        transitionHandler?.removeCallbacksAndMessages(null)
         clearRouteTransition()
+        removeCallbacks(retrySettledPaint)
         transitionAnim?.quitSafely()
         transitionAnim = null
         transitionHandler = null
@@ -506,38 +514,40 @@ class TenunSurfaceView @JvmOverloads constructor(
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        // P1-01/Dot F-TRANSITION-INPUT: while a route transition paints
-        // interpolated layers, the committed scene's settled hit regions
-        // are not where controls appear. Suspend coordinate input until
-        // the accepted target settles — consume the gesture, dispatch
-        // nothing. (Identity-bound IME sessions are not coordinate input
-        // and keep their session/revision checks.)
-        if (isRouteTransitionActive()) {
+        val action = event.actionMasked
+        // Another pointer must never inherit a tap, hold timer, or drag.
+        // A fresh DOWN is the only way to arm a gesture after cancellation.
+        if (action == MotionEvent.ACTION_CANCEL || action == MotionEvent.ACTION_POINTER_DOWN ||
+            action == MotionEvent.ACTION_POINTER_UP || event.pointerCount != 1
+        ) {
+            val hadPress = touchOwner != null
             cancelTouchGesture()
-            return true
+            return hadPress
         }
-        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+        if (action == MotionEvent.ACTION_DOWN) {
             cancelTouchGesture()
+            // Consume a press on interpolated pixels, but never arm it.
+            // Identity-bound IME events keep their session/revision checks.
+            if (transitionBlocksInput()) return true
             val owner = engine?.takeUnless { it.isDisposed } ?: return false
             val scene = sceneHolder.current
-            if (scene != null && !sceneHolder.ownsScene(owner, scene)) return false
-            if (scene == null && sceneHolder.hasRejection) return false
+            if (!ownsTouch(owner, scene)) return false
             touchOwner = owner
             touchScene = scene
+            touchPointerId = event.getPointerId(0)
         }
         val owner = touchOwner ?: return false
         val scene = touchScene
-        if (!ownsTouch(owner, scene)) {
+        if (event.getPointerId(0) != touchPointerId || !ownsTouch(owner, scene)) {
             cancelTouchGesture()
             return false
         }
-        if (scene != null) return onDisplayListTouch(event, scene)
+        val x = event.x
+        val y = event.y
+        if (scene != null) return onDisplayListTouch(action, scene, x, y)
 
-        if (event.actionMasked == MotionEvent.ACTION_CANCEL) cancelTouchGesture()
-        if (event.actionMasked == MotionEvent.ACTION_UP) {
+        if (action == MotionEvent.ACTION_UP) {
             cancelTouchGesture()
-            val x = event.x
-            val y = event.y
 
             if (titleRect.contains(x, y)) {
                 transferFocus("title")
@@ -561,7 +571,7 @@ class TenunSurfaceView @JvmOverloads constructor(
     }
 
     private fun ownsTouch(owner: TenunEngine, scene: DisplayListScene?): Boolean {
-        if (engine !== owner || owner.isDisposed) return false
+        if (engine !== owner || owner.isDisposed || transitionBlocksInput()) return false
         return if (scene != null) sceneHolder.ownsScene(owner, scene)
         else sceneHolder.current == null && !sceneHolder.hasRejection
     }
@@ -783,27 +793,23 @@ class TenunSurfaceView @JvmOverloads constructor(
             SceneHolder.Outcome.APPLIED -> {
                 if (transitionSource == null) legacyInputGeneration++
                 val applied = sceneHolder.current!!
-                if (applied !== transitionSource) cancelTouchGesture()
                 // TN-183: the scroll extent follows the commit, not the
                 // first draw — a laid-out-but-not-yet-drawn view clamps
                 // touch scrolls and transition snapshots against the new
                 // scene's real bounds instead of a stale zero.
                 if (width > 0 && height > 0) recomputeScrollExtent(applied)
-                // TN-169: a commit carrying a transition animates from the
-                // previously settled scene on the animation thread; the
-                // follow-up redraw defers to the in-flight transition.
+                // TN-169: a new transition starts from the previous accepted
+                // scene; an exact replay doesn't replace or restart its painter.
                 val spec = applied.transition
-                val startsTransition = spec != null && transitionSource != null && applied !== transitionSource
-                if (startsTransition) {
-                    beginRouteTransition(transitionSource!!, applied, spec!!)
+                val startsTransition = if (spec != null && transitionSource != null && applied !== transitionSource) {
+                    beginRouteTransition(transitionSource, applied, spec)
+                    true
                 } else {
-                    // A later accepted scene that does not animate retires
-                    // any older in-flight animation: it must not keep
-                    // painting over the newest committed scene.
-                    clearRouteTransition()
+                    if (applied !== transitionSource) redrawIfAwaitingSettledPaint()
+                    false
                 }
                 if (adoptTextInput) adoptDisplayTextInput(applied, editResponse)
-                onSemanticsCommitted(applied.semantics, startsTransition)
+                onSemanticsCommitted(applied.semantics, legacyNavigation = startsTransition)
                 return true
             }
             SceneHolder.Outcome.REJECTED -> {
@@ -824,7 +830,7 @@ class TenunSurfaceView @JvmOverloads constructor(
                 }
                 return false
             }
-            SceneHolder.Outcome.NOT_A_DISPLAY_LIST -> clearRouteTransition()
+            SceneHolder.Outcome.NOT_A_DISPLAY_LIST -> Unit
         }
         try {
             val root = JSONObject(sceneJson)
@@ -833,6 +839,7 @@ class TenunSurfaceView @JvmOverloads constructor(
                 cancelTouchGesture()
                 endDisplayTextInput(notifyRuntime = false)
             }
+            clearRouteTransition()
             sceneHolder.clear()
             onSemanticsCommitted(null)
             entries.clear()
@@ -864,6 +871,7 @@ class TenunSurfaceView @JvmOverloads constructor(
                     }
                 }
             }
+            redrawIfAwaitingSettledPaint()
         } catch (e: Exception) {
             // Ignored, preserve local state
         }
@@ -1014,16 +1022,23 @@ class TenunSurfaceView @JvmOverloads constructor(
         // TN-169: an in-flight route transition owns the surface — a plain
         // redraw here would blank its first frame; the transition settles
         // with its own final render.
-        if (synchronized(paintLock) { activeRouteTransition } != null) return
         // Transition frames draw from the animation thread; the paint lock
         // keeps at most one thread between lock and post.
         synchronized(paintLock) {
-            val canvas = lockDrawCanvas() ?: return
+            if (activeRouteTransition != null) return
+            removeCallbacks(retrySettledPaint)
+            val canvas = lockDrawCanvas()
+            if (canvas == null) {
+                // A cut to a plain scene still needs to post settled pixels.
+                if (awaitingSettledPaint && isAttachedToWindow) postOnAnimation(retrySettledPaint)
+                return
+            }
             try {
                 renderScene(canvas)
             } finally {
                 holder.unlockCanvasAndPost(canvas)
             }
+            awaitingSettledPaint = false
         }
     }
 
@@ -1060,8 +1075,13 @@ class TenunSurfaceView @JvmOverloads constructor(
     private var transitionAnim: HandlerThread? = null
     private var transitionHandler: Handler? = null
     private var activeRouteTransition: RouteTransitionState? = null
+    // Set if an animated layer was retired before posting settled pixels.
+    private var awaitingSettledPaint = false
+    private val retrySettledPaint = Runnable { redrawIfAwaitingSettledPaint() }
 
-    private fun isRouteTransitionActive(): Boolean = synchronized(paintLock) { activeRouteTransition != null }
+    private fun redrawIfAwaitingSettledPaint() {
+        if (synchronized(paintLock) { awaitingSettledPaint }) redraw()
+    }
 
     /** Acceptance observation: frames the animation thread evaluated. */
     @Volatile var transitionFrameCountForTest: Int = 0
@@ -1070,6 +1090,10 @@ class TenunSurfaceView @JvmOverloads constructor(
     /** TN-169 acceptance observation: whether a route transition is in flight. */
     val isTransitionActiveForTest: Boolean
         get() = synchronized(paintLock) { activeRouteTransition != null }
+
+    private fun transitionBlocksInput(): Boolean = synchronized(paintLock) {
+        activeRouteTransition != null || (isSurfaceValid && awaitingSettledPaint)
+    }
 
     /** TN-183 acceptance observation: the scroll offset the active route
      * transition snapshots its layers under (null when no transition runs). */
@@ -1101,51 +1125,47 @@ class TenunSurfaceView @JvmOverloads constructor(
      *  JavaScript configured the transition; the host evaluates it. */
     private fun beginRouteTransition(from: DisplayListScene, to: DisplayListScene, spec: SceneTransition) {
         val state = RouteTransitionState(from, to, spec, SystemClock.uptimeMillis(), scrollY)
-        synchronized(paintLock) { activeRouteTransition = state }
         val handler = ensureTransitionHandler()
-        handler.removeCallbacksAndMessages(null)
-        handler.post(transitionFrameRunnable)
+        synchronized(paintLock) {
+            activeRouteTransition = state
+            handler.post(transitionFrames(state, handler))
+        }
     }
 
-    private val transitionFrameRunnable = object : Runnable {
+    private fun transitionFrames(state: RouteTransitionState, handler: Handler): Runnable = object : Runnable {
         override fun run() {
-            val state = synchronized(paintLock) { activeRouteTransition } ?: return
-            val elapsed = SystemClock.uptimeMillis() - state.startUptimeMs
-            val raw = SceneTransitionEvaluator.progress(elapsed, state.spec.durationMs)
-            transitionFrameCountForTest++
-            if (!isSurfaceValid) {
-                // No surface: frames still evaluate (the clock keeps the
-                // transition honest); drawing resumes when a surface exists.
-                if (raw < 1f) transitionHandler?.postDelayed(this, FRAME_DELAY_MS)
-                else clearRouteTransition(state)
-                return
-            }
             synchronized(paintLock) {
                 if (activeRouteTransition !== state) return
-                val canvas = lockDrawCanvas()
+                val elapsed = SystemClock.uptimeMillis() - state.startUptimeMs
+                val raw = SceneTransitionEvaluator.progress(elapsed, state.spec.durationMs)
+                transitionFrameCountForTest++
+                val canvas = if (isSurfaceValid) lockDrawCanvas() else null
                 if (canvas != null) {
                     try {
-                        if (raw >= 1f) {
-                            renderScene(canvas) // settle on the committed scene
-                        } else {
-                            renderTransitionFrame(canvas, state, raw)
-                        }
+                        if (raw >= 1f) renderDisplayList(canvas, state.to)
+                        else renderTransitionFrame(canvas, state, raw)
                     } finally {
                         holder.unlockCanvasAndPost(canvas)
                     }
                 }
-            }
-            if (raw < 1f) {
-                transitionHandler?.postDelayed(this, FRAME_DELAY_MS)
-            } else {
-                clearRouteTransition(state)
+                // A live surface that couldn't post still has old pixels.
+                // Keep input closed and retry rather than settling on time alone.
+                if (raw < 1f || (isSurfaceValid && canvas == null)) {
+                    handler.postDelayed(this, FRAME_DELAY_MS)
+                } else {
+                    activeRouteTransition = null
+                    awaitingSettledPaint = false
+                }
             }
         }
     }
 
-    private fun clearRouteTransition(expected: RouteTransitionState? = null) {
+    private fun clearRouteTransition() {
         synchronized(paintLock) {
-            if (expected == null || activeRouteTransition === expected) activeRouteTransition = null
+            if (activeRouteTransition == null) return
+            transitionHandler?.removeCallbacksAndMessages(null)
+            activeRouteTransition = null
+            awaitingSettledPaint = true
         }
     }
 
@@ -1259,27 +1279,25 @@ class TenunSurfaceView @JvmOverloads constructor(
         }
     }
 
-    private fun onDisplayListTouch(event: MotionEvent, scene: DisplayListScene): Boolean {
-        when (event.actionMasked) {
+    private fun onDisplayListTouch(action: Int, scene: DisplayListScene, x: Float, y: Float): Boolean {
+        when (action) {
             MotionEvent.ACTION_DOWN -> {
-                touchDownX = event.x
-                touchDownY = event.y
-                touchLastY = event.y
-                isScrolling = false
-                longPressFired = false
+                touchDownX = x
+                touchDownY = y
+                touchLastY = y
                 // TN-161: the region under the DOWN point owns this gesture.
-                activeScrollRegion = scrollRegionUnder(scene, event.x, event.y)
-                scheduleLongPress(scene, event.x, event.y)
+                activeScrollRegion = scrollRegionUnder(scene, x, y)
+                scheduleLongPress(scene, x, y)
             }
             MotionEvent.ACTION_MOVE -> {
-                val dy = touchLastY - event.y
-                touchLastY = event.y
+                val dy = touchLastY - y
+                touchLastY = y
                 // Slop is axis-agnostic: a horizontal drag past slop also
                 // ends the long-press wait (the hold timer hit-tests the
                 // DOWN point — a finger that wandered sideways must not
                 // still trigger it).
                 if (!isScrolling &&
-                    (Math.abs(event.y - touchDownY) > touchSlop || Math.abs(event.x - touchDownX) > touchSlop)
+                    (Math.abs(y - touchDownY) > touchSlop || Math.abs(x - touchDownX) > touchSlop)
                 ) {
                     isScrolling = true
                     cancelLongPressTimer()
@@ -1292,9 +1310,8 @@ class TenunSurfaceView @JvmOverloads constructor(
             MotionEvent.ACTION_UP -> {
                 val tap = !isScrolling && !longPressFired
                 cancelTouchGesture()
-                if (tap) dispatchRegionHit(scene, event.x, event.y, action = "tap")
+                if (tap) dispatchRegionHit(scene, x, y, action = "tap")
             }
-            MotionEvent.ACTION_CANCEL -> cancelTouchGesture()
         }
         return true
     }
@@ -1321,6 +1338,7 @@ class TenunSurfaceView @JvmOverloads constructor(
         cancelLongPressTimer()
         touchOwner = null
         touchScene = null
+        touchPointerId = -1
         activeScrollRegion = null
         isScrolling = false
         longPressFired = false
@@ -1387,6 +1405,7 @@ class TenunSurfaceView @JvmOverloads constructor(
      * a finger does (ADR-0025 rule 3).
      */
     private fun dispatchSceneAction(scene: DisplayListScene, action: String, payloadJson: String?): Boolean {
+        if (transitionBlocksInput()) return false
         val eng = displaySceneEngine()?.takeIf { sceneHolder.ownsScene(it, scene) } ?: return false
         val payload = taggedPayload(payloadJson, scene.sceneGen)
         // A failed handler keeps the last committed scene and cannot satisfy
@@ -1436,7 +1455,6 @@ class TenunSurfaceView @JvmOverloads constructor(
             sceneHolder.current?.takeIf { scene -> scene.semantics?.nodes?.any { it === node } == true }
 
         override fun dispatchSemanticAction(node: SceneSemantics.Node, action: String): Boolean {
-            if (isRouteTransitionActive()) return false
             val scene = sceneFor(node) ?: return false
             if (node.disabled) return false
             val tapId = (if (action == "long-press") node.longPressTapId else node.pressTapId) ?: return false
@@ -1445,15 +1463,16 @@ class TenunSurfaceView @JvmOverloads constructor(
         }
 
         override fun setSemanticText(node: SceneSemantics.Node, text: String): Boolean {
-            if (isRouteTransitionActive()) return false
-            if (sceneFor(node) == null || node.role != "textfield" || node.readOnly || node.disabled) return false
+            if (transitionBlocksInput() || sceneFor(node) == null ||
+                node.role != "textfield" || node.readOnly || node.disabled
+            ) return false
             val owner = displaySceneEngine() ?: return false
             val virtualId = semanticsBridgeState.virtualIdFor(node.id) ?: return false
             // Focus via the ordinary tap, then require the same semantic
             // control and engine to have adopted the editing session.
             if (textInputSession.current?.id != node.id && !dispatchSemanticAction(node, "tap")) return false
-            if (displaySceneEngine() !== owner || semanticsBridgeState.virtualIdFor(node.id) != virtualId ||
-                textInputSession.current?.id != node.id
+            if (transitionBlocksInput() || displaySceneEngine() !== owner ||
+                semanticsBridgeState.virtualIdFor(node.id) != virtualId || textInputSession.current?.id != node.id
             ) return false
             val token = textInputSession.token() ?: return false
             // ACTION_SET_TEXT is a full replacement by Android contract:
@@ -1518,8 +1537,8 @@ class TenunSurfaceView @JvmOverloads constructor(
     }
 
     /** Applied-scene hook: advance the bridge and emit its diff as events. */
-    private fun onSemanticsCommitted(semantics: SceneSemantics?, routeTransition: Boolean = false) {
-        val diff = semanticsBridgeState.onSceneCommitted(semantics, routeTransition && semantics?.ownerId == null)
+    private fun onSemanticsCommitted(semantics: SceneSemantics?, legacyNavigation: Boolean = false) {
+        val diff = semanticsBridgeState.onSceneCommitted(semantics, legacyNavigation)
         if (!isShown || context.getSystemService(AccessibilityManager::class.java)?.isEnabled != true) return
         if (diff.structureChanged) {
             // Services cache the host node's child list, not just individual nodes.

@@ -374,8 +374,8 @@ export interface SemanticState {
  * GestureDetector's caption) does not double-emit.
  */
 export interface SemanticNode extends FixedPosition {
-  /** Stable paint-state key: app-supplied, else derived from the bounds
-   *  (stable while the node keeps its geometry — the ScrollView id rule). */
+  /** App-supplied control ID (not a list slot), or `sem@…` for bounds-derived
+   *  layout IDs that cannot establish action continuity across commits. */
   id: string;
   role: SemanticRole;
   /** Primary announcement text (a widget's visible label/caption). */
@@ -398,23 +398,19 @@ export interface SemanticNode extends FixedPosition {
 
 /**
  * The semantics projection riding an atomic scene commit (TN-179). The
- * projection is a pure function of the scene: hosts pair stable node ids
- * with their OWN commit counter (the generation) to restore accessibility
- * focus across swaps — a scene-carried counter would make identical
- * layouts differ byte-wise and break host-parity gates.
+ * layout projection is deterministic. The runtime can add a scope for
+ * app-supplied IDs so a new route activation cannot inherit action handles.
  */
 export interface SceneSemantics {
+  semanticsVersion: 1;
   /**
-   * P1-01/Dot F-A11Y-ROUTE-IDENTITY: runtime screen-session identity
-   * (route + navigation epoch), stamped by ApplicationRuntime at render.
-   * Hosts retire every virtual id when it changes, so a stale platform
-   * handle from a previous screen can never resolve an identical-looking
-   * control (same bounds-derived id, label, tap index) on the new screen.
-   * Optional unknown-field precedent: old hosts ignore it; absent means
-   * the bundle makes no owner claim (legacy continuity rules apply).
+   * Opaque screen-session identity (route + epoch), stamped by the runtime
+   * and unchanged by ordinary repaints. A changed owner retires the whole
+   * virtual tree. Bounds-derived action handles retire on replacement even
+   * within an owner. Without an owner, no action handle can persist across
+   * replacements. Older hosts may ignore this optional field.
    */
   ownerId?: string;
-  semanticsVersion: 1;
   nodes: SemanticNode[];
 }
 
@@ -2501,8 +2497,8 @@ export function layoutScreen(
         ...(transparent ? { transparent: true as const } : {}),
         ops: ctx.ops,
         taps: ctx.tapRegions,
-        // TN-179: the semantics projection rides every atomic commit and
-        // is a pure function of the scene (host-side generations).
+        // TN-179: layout emits a deterministic semantics projection. The
+        // runtime stamps its route owner when proposing a scene.
         semantics: {
           semanticsVersion: 1 as const,
           nodes: ctx.semantics,

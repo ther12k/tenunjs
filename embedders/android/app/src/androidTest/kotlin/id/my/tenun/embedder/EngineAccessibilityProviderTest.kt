@@ -36,7 +36,7 @@ class EngineAccessibilityProviderTest : DeviceAcceptanceBase() {
               ],
               taps:[{x:16, y:64, w:96, h:64, action:'tap', payload:{id:0}},
                     {x:144, y:64, w:96, h:64, action:'tap', payload:{id:1}}],
-              semantics:{semanticsVersion:1, nodes:[
+              semantics:{semanticsVersion:1,ownerId:'counter#1',nodes:[
                 {id:'counter', role:'text', label:'count '+count,
                  bounds:{x:16, y:16, w:200, h:36}},
                 {id:'plus', role:'button', label:'Plus',

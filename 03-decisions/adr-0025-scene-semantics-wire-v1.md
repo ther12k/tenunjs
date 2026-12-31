@@ -25,7 +25,7 @@ against it.
 ## Decision
 
 1. **The projection rides the scene** as an optional top-level block
-   `scene.semantics = { semanticsVersion: 1, nodes: SemanticNode[] }` —
+   `scene.semantics = { semanticsVersion: 1, ownerId?: string, nodes: SemanticNode[] }` —
    the `scene.transition` precedent: hosts that predate it ignore an
    unknown field, so the wire change is additive and every existing
    bundle/host pairing keeps working. The block is present on every
@@ -42,13 +42,19 @@ against it.
    accessibility actions therefore run the identical typed controller
    actions touch runs (01-requirements/accessibility-requirements.md:16)
    with zero new dispatch verbs.
-4. **Stable ids, host-side generations.** Node ids are app-supplied
-   (`semanticsId` props, TextField ids) or bounds-derived
-   (`sem@x,y,w,h` — stable while geometry is stable, the ScrollView rule).
-   The scene carries NO epoch counter: the projection is a pure function
-   of the scene so identical layouts stay byte-identical across hosts
-   (browser/native parity gates depend on this); hosts pair stable ids
-   with their own commit counter for accessibility focus restoration.
+4. **Layout ids are not always action identities.** Node ids are app-supplied
+   (`semanticsId` props, TextField ids) or bounds-derived (`sem@…`).
+   The layout projection stays deterministic. The application runtime adds
+   an optional non-empty string `ownerId` (route + activation epoch).
+   It stays unchanged on ordinary renders and same-route navigation, and
+   changes when navigation, Back, or restore changes the route or restores
+   its mounted session. Hosts compare this value as an opaque string.
+   Android retires the whole virtual tree on an owner change, or on legacy
+   animated navigation with no owner. Across other accepted replacements,
+   actionable IDs survive only with a known owner and a stable explicit ID;
+   bounds-derived IDs identify slots, not targets. Apps must not reuse an
+   explicit ID for a different control within one owner. Exact acknowledged
+   replays are not replacements. Older hosts can ignore `ownerId`.
 5. **Content-space tagging.** Nodes inside a scroll region carry the
    region id exactly as their taps do; hosts resolve bounds against the
    scroll offset.

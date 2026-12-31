@@ -30,46 +30,44 @@ class SceneAccessibilityBridgeTest {
     )
 
     @Test
-    fun ownerIdentityRetiresHandlesWithoutBreakingFieldUpdates() {
+    fun routeOwnerChangeRetiresTheWholeTreeWithoutDiffingAcrossRoutes() {
         val state = SemanticsBridgeState()
-        val button = node("bounds", role = "button", label = "Open", pressTapId = 0)
-        val field = node("field", role = "textfield", value = "one", pressTapId = 1)
-        state.onSceneCommitted(SceneSemantics(listOf(button, field), "A#0"))
-        val oldButton = state.virtualIdFor("bounds")!!
-        val oldField = state.virtualIdFor("field")!!
-        assertTrue(state.setAccessibilityFocus(oldField))
-        state.onSceneCommitted(SceneSemantics(listOf(button, field.copy(value = "two", focused = true)), "A#0"))
-        assertEquals(oldField, state.virtualIdFor("field"))
-        assertEquals(oldField, state.focusedVirtualId())
-        val diff = state.onSceneCommitted(SceneSemantics(listOf(button, field), "B#1"))
+        val action = node("go", role = "button", label = "Go", pressTapId = 0).copy(longPressTapId = 1)
+        val status = node("status", value = "one", liveRegion = true)
+        state.onSceneCommitted(SceneSemantics(listOf(action, status), ownerId = "A#1"))
+        val oldAction = state.virtualIdFor(action.id)!!
+        val oldStatus = state.virtualIdFor(status.id)!!
+        assertTrue(state.setAccessibilityFocus(oldStatus))
+        val diff = state.onSceneCommitted(SceneSemantics(listOf(action.copy(), status.copy(value = "two")), ownerId = "B#2"))
         assertTrue(diff.structureChanged)
         assertTrue(diff.focusCleared)
         assertTrue(diff.announcements.isEmpty())
-        assertNull(state.nodeByVirtualId(oldButton))
-        assertNull(state.nodeByVirtualId(oldField))
-        val second = state.virtualIdFor("bounds")!!
-        assertTrue(second != oldButton)
-        state.onSceneCommitted(SceneSemantics(listOf(button, field), "A#2"))
+        assertNull(state.nodeByVirtualId(oldAction))
+        assertNull(state.nodeByVirtualId(oldStatus))
+        val second = state.virtualIdFor(action.id)!!
+        assertEquals(action, state.nodeByVirtualId(second))
+        state.onSceneCommitted(SceneSemantics(listOf(action, status), ownerId = "A#3"))
         assertNull(state.nodeByVirtualId(second))
-        assertTrue(state.virtualIdFor("bounds") != oldButton)
+        assertTrue(state.virtualIdFor(action.id) != oldAction)
     }
 
     @Test
     fun legacyTransitionRetiresIdenticalNodes() {
         val state = SemanticsBridgeState()
-        val semantics = SceneSemantics(listOf(node("button", role = "button", label = "Open", pressTapId = 0)))
+        val semantics = SceneSemantics(listOf(node("title", label = "Details")))
         state.onSceneCommitted(semantics)
-        val old = state.virtualIdFor("button")!!
+        val old = state.virtualIdFor("title")!!
         assertTrue(state.setAccessibilityFocus(old))
-        val diff = state.onSceneCommitted(semantics, forceRetireAll = true)
+        val diff = state.onSceneCommitted(semantics.copy(), legacyNavigation = true)
         assertTrue(diff.structureChanged)
         assertTrue(diff.focusCleared)
         assertNull(state.nodeByVirtualId(old))
-        assertTrue(state.virtualIdFor("button") != old)
+        assertTrue(state.virtualIdFor("title") != old)
     }
 
     @Test
-    fun ownerIdParsingIsStrict() {
+    fun ownerIdParsingIsStrictWhenPresent() {
+        assertNull(DisplayListScene.parse(scene("""{"semanticsVersion":1,"nodes":[]}"""))!!.semantics!!.ownerId)
         assertEquals("route#1", DisplayListScene.parse(scene("""{"semanticsVersion":1,"ownerId":"route#1","nodes":[]}"""))!!.semantics!!.ownerId)
         for (bad in listOf("\"\"", "42", "null", "false")) {
             assertThrows(SceneContractException::class.java) {
@@ -147,28 +145,49 @@ class SceneAccessibilityBridgeTest {
     }
 
     @Test
-    fun staleActionHandlesDoNotResolveAfterAControlIsRebound() {
+    fun identicalFallbackActionIsRetiredOnReplacementButNotOnReplay() {
         val state = SemanticsBridgeState()
-        val button = node("bounds-derived-id", role = "button", label = "Open A", pressTapId = 0)
-        val field = node("title", role = "textfield", value = "A", pressTapId = 1)
-        state.onSceneCommitted(SceneSemantics(listOf(button, field)))
-        val oldButton = state.virtualIdFor(button.id)!!
-        val oldField = state.virtualIdFor(field.id)!!
-        assertTrue(state.setAccessibilityFocus(oldButton))
+        val button = node("sem@0,0,10,10", role = "button", label = "Remove", pressTapId = 0)
+        val initial = SceneSemantics(listOf(button), ownerId = "cart#1")
+        state.onSceneCommitted(initial)
+        val stale = state.virtualIdFor(button.id)!!
+        assertFalse(state.onSceneCommitted(initial).structureChanged) // acknowledged replay
+        assertEquals(stale, state.virtualIdFor(button.id))
 
-        // Same semantic id and tap slot, different control at those bounds.
-        val replacement = button.copy(label = "Open C")
-        val edited = field.copy(value = "typed", focused = true)
-        val changed = state.onSceneCommitted(SceneSemantics(listOf(replacement, edited)))
+        // Another item inherits the exact same bounds-derived node.
+        val changed = state.onSceneCommitted(SceneSemantics(listOf(button.copy()), ownerId = "cart#1"))
+        assertNull(state.nodeByVirtualId(stale))
         assertTrue(changed.structureChanged)
-        assertTrue(changed.focusCleared)
-        assertNull(state.nodeByVirtualId(oldButton))
-        assertEquals(replacement, state.nodeByVirtualId(state.virtualIdFor(button.id)!!))
-        assertEquals(edited, state.nodeByVirtualId(oldField)) // ordinary edits retain focus/identity
+        assertEquals(button, state.nodeByVirtualId(state.virtualIdFor(button.id)!!))
+    }
 
-        // A different focus tap must not receive an old ACTION_SET_TEXT.
-        state.onSceneCommitted(SceneSemantics(listOf(replacement, edited.copy(pressTapId = 2))))
+    @Test
+    fun explicitFieldKeepsFocusThroughUpdatesAndReindexedTapsButNotAcrossOwners() {
+        val state = SemanticsBridgeState()
+        val field = node("title", role = "textfield", value = "A", pressTapId = 1)
+        state.onSceneCommitted(SceneSemantics(listOf(field), ownerId = "A#1"))
+        val oldField = state.virtualIdFor(field.id)!!
+        assertTrue(state.setAccessibilityFocus(oldField))
+        val edited = field.copy(value = "typed", focused = true, pressTapId = 2)
+        val changed = state.onSceneCommitted(SceneSemantics(listOf(edited), ownerId = "A#1"))
+        assertFalse(changed.focusCleared)
+        assertEquals(edited, state.nodeByVirtualId(oldField))
+        assertEquals(oldField, state.focusedVirtualId())
+
+        val onOtherRoute = state.onSceneCommitted(SceneSemantics(listOf(edited), ownerId = "B#2"))
+        assertTrue(onOtherRoute.focusCleared)
         assertNull(state.nodeByVirtualId(oldField))
+        assertEquals(edited, state.nodeByVirtualId(state.virtualIdFor(field.id)!!))
+    }
+
+    @Test
+    fun missingOwnerCannotProveContinuityEvenWithTheSameNamedButton() {
+        val state = SemanticsBridgeState()
+        val action = node("go", role = "button", label = "Go", pressTapId = 0)
+        state.onSceneCommitted(SceneSemantics(listOf(action)))
+        val stale = state.virtualIdFor(action.id)!!
+        state.onSceneCommitted(SceneSemantics(listOf(action.copy())))
+        assertNull(state.nodeByVirtualId(stale))
     }
 
     @Test
@@ -235,12 +254,13 @@ class SceneAccessibilityBridgeTest {
     @Test
     fun focusSurvivesIdStabilityAndClearsWhenTheNodeDisappears() {
         val state = SemanticsBridgeState()
-        state.onSceneCommitted(SceneSemantics(listOf(node("a", role = "button", pressTapId = 0))))
+        val action = node("a", role = "button", pressTapId = 0)
+        state.onSceneCommitted(SceneSemantics(listOf(action), ownerId = "A#1"))
         val idA = state.virtualIdFor("a")!!
         assertTrue(state.setAccessibilityFocus(idA))
         assertEquals(idA, state.focusedVirtualId())
-        // Same id on the next commit: focus persists.
-        state.onSceneCommitted(SceneSemantics(listOf(node("a", role = "button", pressTapId = 0))))
+        // Same explicit id and owner on the next commit: focus persists.
+        state.onSceneCommitted(SceneSemantics(listOf(action.copy()), ownerId = "A#1"))
         assertEquals(idA, state.focusedVirtualId())
         // The focused node leaves the scene: focus clears.
         val diff = state.onSceneCommitted(SceneSemantics(listOf(node("z"))))

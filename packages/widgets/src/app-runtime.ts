@@ -312,7 +312,9 @@ export class ApplicationRuntime {
   /** TN-142: latest payload per state channel (latest-wins; see pushState). */
   private readonly stateChannels = new Map<string, unknown>();
   private current: string;
-  private routeEpoch = 0;
+  // Fresh per activation. A route restored later must not recover its old
+  // platform action handles, even when its semantic nodes look identical.
+  private routeEpoch = 1;
   private lastTapRuns: Array<() => void> = [];
   /**
    * P1-01 generation ownership. `acceptedBindings` is PINNED: rejected
@@ -569,7 +571,6 @@ export class ApplicationRuntime {
       ? null
       : normalizeSceneTransition(options.transition);
     if (this.current !== name) {
-      this.routeEpoch++;
       this.endTextInput();
       // Plan B2: Back routes through one owner. Every route CHANGE records
       // the origin for goBack() — same-name navigation never grows the
@@ -577,6 +578,7 @@ export class ApplicationRuntime {
       // without limit; the oldest origins drop past the cap.
       this.backStack.push(this.current);
       if (this.backStack.length > BACK_STACK_CAP) this.backStack.shift();
+      this.routeEpoch = this.nextSceneGen;
     }
     this.current = name;
     this.activateRoute(name);
@@ -633,8 +635,8 @@ export class ApplicationRuntime {
     if (origin === undefined) return false;
     this.pendingTransition = null;
     if (this.current !== origin) {
-      this.routeEpoch++;
       this.endTextInput();
+      this.routeEpoch = this.nextSceneGen;
     }
     this.current = origin;
     this.activateRoute(origin);
@@ -654,7 +656,6 @@ export class ApplicationRuntime {
     this.assertLive();
     let fields: Map<string, TextFieldBinding>;
     const { scene, semanticScene, tapRuns, textFields } = this.lowerCurrentScreen((id) => this.focusTextInput(fields.get(id)));
-    if (scene.semantics) scene.semantics.ownerId = `${this.current}#${this.routeEpoch}`;
     fields = new Map(textFields.map((binding) => [binding.props.id, binding]));
     const focused = textFields.find((binding) => binding.descriptor.focused)?.descriptor;
     const textInput = focused ? {
@@ -672,6 +673,8 @@ export class ApplicationRuntime {
       throw new ApplicationRuntimeError("INVALID_VIEW", "scene generations are exhausted");
     }
     this.nextSceneGen++;
+    // semanticScene shares the same projection when color refs are present.
+    if (scene.semantics) scene.semantics.ownerId = `${this.current}#${this.routeEpoch}`;
     this.pendingBindings.set(sceneGen, { route: this.current, tapRuns, textFields: fields, textInput,
       textInputEpoch: this.textInputEpoch });
     while (this.pendingBindings.size > 8) {
@@ -1125,7 +1128,7 @@ export class ApplicationRuntime {
       const replacements = pending.map(([name, state]) => this.mount(name, { state }));
       for (const session of replacements) this.sessions.set(session.name, session);
     }
-    if ((knownRoute && route !== this.current) || names.includes(this.current)) this.routeEpoch++;
+    if ((knownRoute && route !== this.current) || names.includes(this.current)) this.routeEpoch = this.nextSceneGen;
     if (knownRoute) this.current = route;
     // The restored screen has not rendered yet: ids from the previously
     // committed scene must not dispatch against it.

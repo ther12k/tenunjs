@@ -339,6 +339,25 @@ class TenunSurfaceViewTest {
     }
 
     @Test
+    fun painterRetirementRunsAfterAckButBeforePublishingOnlyAReplacement() {
+        val retiredOwners = mutableListOf<Long?>()
+        lateinit var holder: SceneHolder
+        holder = SceneHolder { retiredOwners.add(holder.current?.sceneGen) }
+        val engine = Any()
+        fun scene(gen: Long) = """{"tenun":"display-list","sceneGen":$gen,"ops":[]}"""
+        holder.apply(scene(1), engine)
+        holder.apply(scene(1), engine) { error("replay must not ack") }
+        holder.apply(scene(2), engine) { false }
+        assertEquals(listOf<Long?>(null), retiredOwners)
+        holder.apply(scene(3), engine) {
+            assertEquals(listOf<Long?>(null), retiredOwners) // not retired during ack
+            true
+        }
+        assertEquals(listOf(null, 1L), retiredOwners) // previous scene still current at retirement
+        assertEquals(3L, holder.current!!.sceneGen)
+    }
+
+    @Test
     fun legacyTouchSceneUsesCommitIdentityEvenWhenUnstampedBytesMatch() {
         val holder = SceneHolder()
         val engine = Any()

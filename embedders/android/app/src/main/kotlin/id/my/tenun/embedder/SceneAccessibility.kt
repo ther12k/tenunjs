@@ -16,9 +16,8 @@ import android.view.accessibility.AccessibilityNodeProvider
  * and announcement decisions are JVM-unit-testable. The provider below
  * is the thin framework glue that maps state onto AccessibilityNodeInfo.
  *
- * Host-side generations (ADR-0025): every applied scene commit advances
- * the bridge — stable semantic controls keep their virtual ids across
- * commits, but a detectable replacement retires its platform action handle.
+ * Android sends a virtual id, not the commit that exposed it. Action
+ * handles survive commits only for explicit IDs in the same owner scope.
  */
 class SemanticsBridgeState {
 
@@ -35,10 +34,9 @@ class SemanticsBridgeState {
     )
 
     private val virtualIds = HashMap<String, Int>()
-    private val retiredIds = HashSet<Int>()
-    private var nextVirtualId = FIRST_VIRTUAL_ID
+    private var nextVirtualId = FIRST_VIRTUAL_ID.toLong()
+    private var committed: SceneSemantics? = null
     private var focusedVirtualId: Int? = null
-    private var currentOwnerId: String? = null
     private var current: Map<String, SceneSemantics.Node> = emptyMap()
     private var currentOrdered: List<SceneSemantics.Node> = emptyList()
 
@@ -69,60 +67,54 @@ class SemanticsBridgeState {
      * allocated in emission order and retired ids are never reused. Android
      * actions carry only a virtual id, not the scene that exposed it. A
      * detectably rebound control must get a new id; a text field's ordinary
-     * value/focus updates must not invalidate its action handle.
+     * value/focus updates must not invalidate its action handle. A route
+     * change resets the whole tree, including legacy animated navigation
+     * when the producer cannot supply an owner ID.
      */
-    /**
-     * [forceRetireAll] covers legacy bundles with no ownerId whose commit
-     * carries a route transition (animated navigation is a route change
-     * by definition). Owner-stamped scenes retire via owner change alone.
-     */
-    fun onSceneCommitted(semantics: SceneSemantics?, forceRetireAll: Boolean = false): CommitDiff {
-        val previousFocus = focusedVirtualId
-        val ownerChanged = currentOwnerId != semantics?.ownerId || forceRetireAll
-        val oldOrder = currentOrdered
+    fun onSceneCommitted(semantics: SceneSemantics?, legacyNavigation: Boolean = false): CommitDiff {
+        // SceneHolder preserves the projection object on exact acknowledged
+        // replay; equal contents of newly applied scenes are not a replay.
+        if (semantics === committed) return CommitDiff(emptyList(), emptyList(), false, false)
+        val ownerId = semantics?.ownerId
+        val ownerChanged = ownerId != committed?.ownerId || (ownerId == null && legacyNavigation)
         val previous = if (ownerChanged) emptyMap() else current
-        val previousOrder = if (ownerChanged) emptyList() else currentOrdered
-        if (ownerChanged || semantics == null) {
-            retiredIds.addAll(virtualIds.values)
-            virtualIds.clear()
-        }
-        currentOwnerId = semantics?.ownerId
+        val previousOrder = currentOrdered
+        val previousFocus = focusedVirtualId
+        committed = semantics
         if (semantics == null) {
             current = emptyMap()
             currentOrdered = emptyList()
             virtualIds.clear()
             val cleared = previousFocus != null
             focusedVirtualId = null
-            return CommitDiff(emptyList(), emptyList(), cleared, ownerChanged || oldOrder.isNotEmpty())
+            return CommitDiff(emptyList(), emptyList(), cleared, previousOrder.isNotEmpty())
         }
         val ordered = semantics.nodes
         val reboundIds = ordered.filter { node ->
-            previous[node.id]?.let { wasRebound(it, node) } == true
+            previous[node.id]?.let { wasRebound(it, node, ownerId != null) } == true
         }.mapTo(HashSet()) { it.id }
-        val structureChanged = ownerChanged || reboundIds.isNotEmpty() || previousOrder.size != ordered.size ||
-            ordered.indices.any { ordered[it].id != previousOrder[it].id }
         val byId = ordered.associateBy { it.id }
-        for (id in reboundIds) virtualIds.remove(id)?.let { retiredIds.add(it) }
+        if (ownerChanged) virtualIds.clear()
+        for (id in reboundIds) virtualIds.remove(id)
         for (node in ordered) {
-            if (node.id !in virtualIds) {
-                var candidate = nextVirtualId
-                while (candidate in retiredIds) candidate++
-                nextVirtualId = candidate + 1
-                virtualIds[node.id] = candidate
+            // Fail closed rather than wrapping into Android's reserved IDs
+            // or recycling a stale handle if the view ever exhausts IDs.
+            if (node.id !in virtualIds && nextVirtualId <= Int.MAX_VALUE) {
+                virtualIds[node.id] = (nextVirtualId++).toInt()
             }
         }
-        val removedIds = previous.keys - byId.keys
-        for (id in removedIds) {
-            virtualIds.remove(id)?.let { retiredIds.add(it) }
-        }
+        for (id in previous.keys - byId.keys) virtualIds.remove(id)
         current = byId
-        currentOrdered = ordered
+        currentOrdered = ordered.filter { it.id in virtualIds }
+        val structureChanged = (ownerChanged && previousOrder.isNotEmpty()) || reboundIds.isNotEmpty() ||
+            previousOrder.size != currentOrdered.size ||
+            currentOrdered.indices.any { currentOrdered[it].id != previousOrder[it].id }
 
         val changed = ArrayList<Int>()
         val announcements = ArrayList<String>()
-        for (node in ordered) {
+        for (node in currentOrdered) {
             val before = previous[node.id] ?: continue // new nodes: no announcement churn
-            if (before.label != node.label || before.value != node.value ||
+            if (before.label != node.label || before.value != node.value || before.hint != node.hint ||
                 before.focused != node.focused || before.disabled != node.disabled ||
                 before.readOnly != node.readOnly
             ) {
@@ -143,14 +135,19 @@ class SemanticsBridgeState {
         return CommitDiff(changed, announcements, focusCleared, structureChanged)
     }
 
-    private fun wasRebound(before: SceneSemantics.Node, after: SceneSemantics.Node): Boolean {
+    private fun wasRebound(before: SceneSemantics.Node, after: SceneSemantics.Node, hasOwner: Boolean): Boolean {
         val actionable = before.role == "textfield" || after.role == "textfield" ||
             before.pressTapId != null || before.longPressTapId != null ||
             after.pressTapId != null || after.longPressTapId != null
-        return actionable && (before.role != after.role || before.label != after.label ||
-            before.hint != after.hint || before.pressTapId != after.pressTapId ||
-            before.longPressTapId != after.longPressTapId || before.disabled != after.disabled ||
-            before.readOnly != after.readOnly)
+        // A bounds-derived ID names a slot, not its occupant. A matching
+        // label, tap index, or list position proves nothing about identity.
+        // For explicit IDs compare action availability, not tap indices,
+        // which can move as unrelated controls enter or leave the scene.
+        return actionable && (!hasOwner || after.id.startsWith("sem@") || before.role != after.role ||
+            before.label != after.label || before.hint != after.hint ||
+            (before.pressTapId == null) != (after.pressTapId == null) ||
+            (before.longPressTapId == null) != (after.longPressTapId == null) ||
+            before.disabled != after.disabled || before.readOnly != after.readOnly)
     }
 
     companion object {
