@@ -80,6 +80,8 @@ export interface HostEnvironment {
   platform?: PlatformKind;
 }
 
+/** Schema-versioned state. Object snapshots detach plain record and array
+ *  data; the host handoff still owns JSON serialization. */
 export interface ApplicationSnapshot {
   readonly route: string;
   readonly states: Record<string, unknown>;
@@ -156,6 +158,54 @@ export class ApplicationRuntimeError extends Error {
     this.name = "ApplicationRuntimeError";
     this.code = code;
   }
+}
+
+function isSnapshotPrototype(prototype: object, intrinsic: ObjectConstructor | ArrayConstructor): boolean {
+  if (prototype === intrinsic.prototype) return true;
+  // A foreign realm has distinct intrinsics. Check the prototype's own
+  // constructor and its backlink, without invoking accessors or trusting a name.
+  const constructor = Object.getOwnPropertyDescriptor(prototype, "constructor")?.value;
+  return typeof constructor === "function" &&
+    Function.prototype.toString.call(constructor) === Function.prototype.toString.call(intrinsic) &&
+    Object.getOwnPropertyDescriptor(constructor, "prototype")?.value === prototype;
+}
+
+/** Copy plain record and array data without normalizing through JSON or
+ *  requiring structuredClone (a bare QuickJS host need not provide it).
+ *  Custom objects and objects with accessors or serializers retain their
+ *  existing references, outside the detached-data guarantee. */
+function copySnapshotData(value: unknown, copies: WeakMap<object, object>): unknown {
+  if (value === null || typeof value !== "object") return value;
+  const existing = copies.get(value);
+  if (existing !== undefined) return existing;
+
+  const prototype = Object.getPrototypeOf(value);
+  const array = Array.isArray(value);
+  if (prototype !== null && !isSnapshotPrototype(prototype, array ? Array : Object)) return value;
+  const properties = Object.getOwnPropertyDescriptors(value) as Record<PropertyKey, PropertyDescriptor>;
+  const keys = Reflect.ownKeys(properties);
+  // Leave executable properties to the existing serializer, with their original receiver.
+  if (keys.some((key) => {
+    const property = properties[key];
+    return !("value" in property) || (key === "toJSON" && typeof property.value === "function");
+  })) return value;
+  if (!Object.hasOwn(properties, "toJSON")) {
+    for (let parent = prototype; parent !== null; parent = Object.getPrototypeOf(parent)) {
+      const serializer = Object.getOwnPropertyDescriptor(parent, "toJSON");
+      if (serializer === undefined) continue;
+      if (!("value" in serializer) || typeof serializer.value === "function") return value;
+      break;
+    }
+  }
+
+  const copy: object = array ? Object.setPrototypeOf([], prototype) : Object.create(prototype);
+  copies.set(value, copy);
+  for (const key of keys) {
+    const property = properties[key];
+    property.value = copySnapshotData(property.value, copies);
+  }
+  Object.defineProperties(copy, properties);
+  return Object.isExtensible(value) ? copy : Object.preventExtensions(copy);
 }
 
 interface Session {
@@ -250,7 +300,7 @@ export class ApplicationRuntime {
     if (!options.screens || typeof options.screens !== "object") {
       throw new ApplicationRuntimeError("INVALID_INITIAL_SCREEN", "runtime requires a screens registry");
     }
-    if (!(options.initial in options.screens)) {
+    if (!Object.hasOwn(options.screens, options.initial)) {
       throw new ApplicationRuntimeError(
         "INVALID_INITIAL_SCREEN",
         `initial route "${options.initial}" is not a registered screen`
@@ -463,7 +513,7 @@ export class ApplicationRuntime {
 
   navigate(name: string, options?: NavigateOptions): void {
     this.assertLive();
-    if (!(name in this.screens)) {
+    if (!Object.hasOwn(this.screens, name)) {
       throw new ApplicationRuntimeError("UNKNOWN_SCREEN", `unknown screen "${name}"`);
     }
     // TN-169: a navigation may request a host-evaluated transition. The
@@ -812,8 +862,10 @@ export class ApplicationRuntime {
 
   exportState(): ApplicationSnapshot {
     this.assertLive();
-    const states: Record<string, unknown> = {};
-    for (const [name, session] of this.sessions) states[name] = session.state;
+    const copies = new WeakMap<object, object>();
+    const states = Object.fromEntries(Array.from(this.sessions, ([name, session]) =>
+      [name, copySnapshotData(session.state, copies)] as const
+    ));
     return { route: this.current, states, stateSchema: APPLICATION_STATE_SCHEMA };
   }
 
@@ -826,19 +878,21 @@ export class ApplicationRuntime {
     // without a schema cannot be compared and is rejected whole. (A schema
     // LESS restore was previously accepted silently — the review probe that
     // pinned this made it a documented fail-closed edge.)
-    if (snapshot.stateSchema === undefined) {
+    const stateSchema = snapshot.stateSchema;
+    if (stateSchema === undefined) {
       throw new ApplicationRuntimeError(
         "SNAPSHOT_INVALID",
         "snapshot is missing stateSchema — export via exportState() before restoring"
       );
     }
-    if (snapshot.stateSchema !== APPLICATION_STATE_SCHEMA) {
+    if (stateSchema !== APPLICATION_STATE_SCHEMA) {
       throw new ApplicationRuntimeError(
         "SNAPSHOT_SCHEMA_MISMATCH",
-        `snapshot stateSchema ${String(snapshot.stateSchema)} does not match runtime schema ${APPLICATION_STATE_SCHEMA}`
+        `snapshot stateSchema ${String(stateSchema)} does not match runtime schema ${APPLICATION_STATE_SCHEMA}`
       );
     }
-    if (snapshot.route !== undefined && typeof snapshot.route !== "string") {
+    const route = snapshot.route;
+    if (route !== undefined && typeof route !== "string") {
       throw new ApplicationRuntimeError("SNAPSHOT_INVALID", "snapshot.route must be a string");
     }
     const ignoreUnknown = options.ignoreUnknownScreens === true;
@@ -846,13 +900,12 @@ export class ApplicationRuntime {
     if (states !== undefined && (!states || typeof states !== "object")) {
       throw new ApplicationRuntimeError("SNAPSHOT_INVALID", "snapshot.states must be an object");
     }
-    // Validate the WHOLE snapshot before touching any session: a rejected
-    // restore leaves route and per-screen state exactly as they were
-    // (restore is atomic; the previous apply-as-you-iterate shape could
-    // half-apply before throwing on a later key).
+    const names: string[] = [];
     if (states !== undefined) {
       for (const name of Object.keys(states)) {
-        if (!(name in this.screens) && !ignoreUnknown) {
+        if (Object.hasOwn(this.screens, name)) {
+          names.push(name);
+        } else if (!ignoreUnknown) {
           throw new ApplicationRuntimeError(
             "UNKNOWN_SCREEN",
             `snapshot references unknown screen "${name}"`
@@ -860,22 +913,22 @@ export class ApplicationRuntime {
         }
       }
     }
-    if (typeof snapshot.route === "string" && !(snapshot.route in this.screens) && !ignoreUnknown) {
+    const knownRoute = route !== undefined && Object.hasOwn(this.screens, route);
+    if (route !== undefined && !knownRoute && !ignoreUnknown) {
       throw new ApplicationRuntimeError(
         "UNKNOWN_SCREEN",
-        `snapshot route "${snapshot.route}" is not a registered screen`
+        `snapshot route "${route}" is not a registered screen`
       );
     }
+    // Prepare all state copies and sessions before replacing any live state.
+    // A failed read, copy or mount must not half-apply the snapshot.
     if (states !== undefined) {
-      for (const name of Object.keys(states)) {
-        if (name in this.screens) {
-          this.sessions.set(name, this.mount(name, (states as Record<string, unknown>)[name]));
-        }
-      }
+      const copies = new WeakMap<object, object>();
+      const pending = names.map((name) => [name, copySnapshotData(states[name], copies)] as const);
+      const replacements = pending.map(([name, state]) => this.mount(name, { state }));
+      for (const session of replacements) this.sessions.set(session.name, session);
     }
-    if (typeof snapshot.route === "string" && snapshot.route in this.screens) {
-      this.current = snapshot.route;
-    }
+    if (knownRoute) this.current = route;
     // The restored screen has not rendered yet: ids from the previously
     // committed scene must not dispatch against it.
     this.lastTapRuns = [];
@@ -929,10 +982,11 @@ export class ApplicationRuntime {
     for (const listener of [...this.staleListeners]) listener();
   }
 
-  private mount(name: string, restoredState?: unknown): Session {
+  private mount(name: string, restored?: { state: unknown }): Session {
     const screen = this.screens[name]!;
     const controller = "controller" in screen ? screen.controller : screen;
-    const state = restoredState !== undefined ? restoredState : controller.initialState();
+    // The presence of a snapshot entry marks a restore, even for undefined state.
+    const state = restored !== undefined ? restored.state : controller.initialState();
     const actions: Record<string, (input?: unknown) => void> = {};
     for (const key of Object.keys(controller.actions)) {
       actions[key] = (input?: unknown) => {
@@ -977,7 +1031,7 @@ export class ApplicationRuntime {
     // settlement fires onStateInvalidation exactly like an async action,
     // so invalidation-driven hosts repaint when the data lands (the
     // Android host settles it through the native job drain, TN-151).
-    if (restoredState === undefined) {
+    if (restored === undefined) {
       const load = (controller as { load?: (ctx: unknown) => unknown }).load;
       if (typeof load === "function") {
         const loaded = load({
