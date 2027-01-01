@@ -254,6 +254,53 @@ describe("function components resolve once per render (measure and place share o
     expect(scene.semantics?.nodes.map((node) => node.label)).toEqual(["Visible label"]);
   });
 
+  test("interactive semantics follow the resolved tree, not authored children", () => {
+    function Hidden(_props: { children: string }): null { return null; }
+    function Label(_props: { children: string }): WidgetNode {
+      return jsxs(Column, { children: [
+        jsx(Text, { children: "Visible label" }),
+        jsx(Hidden, { children: "Hidden label" }),
+      ] });
+    }
+    const tree = jsx(GestureDetector, {
+      onTap: () => {},
+      children: jsx(Label, { children: "Authored label" }),
+    });
+    const { scene } = layoutScreen(theme, tree, 320);
+    expect(scene.semantics?.nodes.map((node) => node.label)).toEqual(["Visible label"]);
+  });
+
+  test("a null decision inside ThemeScope uses the scoped scheme in measure and place", () => {
+    function ScopedOnly(_props: Record<string, never>, context?: { palette: { primary: string } }): WidgetNode | null {
+      return context?.palette.primary === "#00E5FF" ? jsx(Text, { children: "Scoped visible" }) : null;
+    }
+    const tree = ThemeScopeBox({
+      scheme: { primary: "#00E5FF" },
+      children: jsx(ScopedOnly, {}),
+    });
+    const { scene } = layoutScreen(theme, tree as never, 320);
+    const texts = scene.ops.filter((op) => op.op === "text").map((op) => (op as { text: string }).text);
+    expect(texts).toContain("Scoped visible");
+  });
+
+  test("a function returning a malformed widget shape fails with INVALID_TREE", () => {
+    const malformed: unknown[] = [
+      { kind: "text" },
+      { kind: 42, props: {}, children: [] },
+      { kind: "text", props: null, children: [] },
+      { kind: "text", props: [], children: [] },
+      { kind: "text", props: {}, children: "not-a-list" },
+      ["text"],
+      "text",
+      undefined,
+    ];
+    for (const result of malformed) {
+      function Bad(): WidgetNode { return result as WidgetNode; }
+      expect(() => layoutScreen(theme, jsx(Card, { children: jsx(Bad, {}) }), 320))
+        .toThrow(/must return a widget node or null/);
+    }
+  });
+
   test("a root function must resolve to a widget node", () => {
     function Hidden(): null { return null; }
     expect(() => layoutScreen(theme, jsx(Hidden, {}), 320)).toThrow(/root widget cannot resolve to null/);

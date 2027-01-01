@@ -1142,7 +1142,12 @@ function scopedComponentCache(parent: ComponentCache, scope: AnyNode): Component
 }
 
 function isWidgetNode(child: WidgetChild): child is WidgetNode {
-  return typeof child === "object" && child !== null && "kind" in child;
+  if (typeof child !== "object" || child === null || Array.isArray(child)) return false;
+  const node = child as { kind?: unknown; key?: unknown; props?: unknown; children?: unknown };
+  const kindOk = typeof node.kind === "string" || typeof node.kind === "symbol" || typeof node.kind === "function";
+  const keyOk = node.key === undefined || node.key === null || typeof node.key === "string" || typeof node.key === "number";
+  const propsOk = typeof node.props === "object" && node.props !== null && !Array.isArray(node.props);
+  return kindOk && keyOk && propsOk && Array.isArray(node.children);
 }
 
 /**
@@ -1181,6 +1186,8 @@ function childNodes(ctx: InternalContext, node: AnyNode, includeText = true): An
       if (resolved !== null) result.push(resolved);
     } else if (includeText && (typeof child === "string" || typeof child === "number")) {
       result.push({ kind: "text", props: {}, children: [child] });
+    } else if (typeof child === "object" && child !== null && !Array.isArray(child)) {
+      throw new LayoutError("INVALID_TREE", "A widget child must be a widget node, text, or null");
     }
   }
   return result;
@@ -1608,22 +1615,27 @@ function measureNode(ctx: InternalContext, node: AnyNode, bounds: Constraints): 
     // scoped lineHeight/padding inflated painting without inflating the
     // allocated box (sibling overlap, wrong contentHeight/scroll extent).
     const pushed = pushTokenScope(ctx, props.tokens);
-    const prevLocale = ctx.locale;
-    const prevTextScale = ctx.textScale;
-    const prevPlatform = ctx.platform;
-    const prevComponents = ctx.componentCache;
-    if (props.locale !== undefined) ctx.locale = validateLocale(props.locale, "ThemeScope locale");
-    if (props.textScale !== undefined) ctx.textScale = validateTextScale(props.textScale, "ThemeScope textScale");
-    if (props.platform !== undefined) ctx.platform = validatePlatform(props.platform, "ThemeScope platform");
-    ctx.componentCache = scopedComponentCache(prevComponents, node);
+    // Scheme/slots parity with place(): function widgets resolved during
+    // measure are cached for place, so a null decision based on the scoped
+    // palette must see the same scheme in both passes.
+    const merged: SchemeRoles = { ...ctx.palette, ...((props.scheme as Partial<SchemeRoles>) ?? {}) };
+    const slotOverlay = props.slots as Partial<Record<string, string>> | undefined;
+    const pushedSlots = slotOverlay !== undefined && slotOverlay !== null && typeof slotOverlay === "object";
+    if (pushedSlots) ctx.slotScopes.push(slotOverlay);
+    const scoped: InternalContext = {
+      ...ctx,
+      palette: merged,
+      theme: { ...ctx.theme, colors: { ...ctx.theme.colors, ...scopeThemeColors(merged) } },
+      componentCache: scopedComponentCache(ctx.componentCache, node),
+      locale: props.locale !== undefined ? validateLocale(props.locale, "ThemeScope locale") : ctx.locale,
+      textScale: props.textScale !== undefined ? validateTextScale(props.textScale, "ThemeScope textScale") : ctx.textScale,
+      platform: props.platform !== undefined ? validatePlatform(props.platform, "ThemeScope platform") : ctx.platform,
+    };
     try {
-      return decorationLayout(ctx, childNodes(ctx, node), bounds).frame;
+      return decorationLayout(scoped, childNodes(scoped, node), bounds).frame;
     } finally {
       if (pushed) ctx.tokenScopes.pop();
-      ctx.locale = prevLocale;
-      ctx.textScale = prevTextScale;
-      ctx.platform = prevPlatform;
-      ctx.componentCache = prevComponents;
+      if (pushedSlots) ctx.slotScopes.pop();
     }
   }
   if (kind === SizedBoxKind) {
@@ -2402,15 +2414,19 @@ function semanticId(id: unknown, b: { x: number; y: number; w: number; h: number
   return `sem@${b.x},${b.y},${b.w},${b.h}`;
 }
 
-/** TN-179: collect authored labels for interactive parents. A function
- *  that layout resolved to null contributes no label or descendants. */
+/** TN-179: collect labels from the resolved (painted) tree for interactive
+ *  parents. Authored children of a function widget are not painted unless
+ *  the function returns them; a function resolved to null, or never
+ *  resolved by layout, contributes no label or descendants. */
 function deepTextContent(cache: ComponentCache, node: AnyNode): string {
   let result: AnyNode | null | undefined = node;
   while (result && typeof result.kind === "function") result = cache.resolved.get(result);
-  if (result === null) return "";
-  const childCache = result?.kind === ThemeScope ? cache.scopes.get(result) ?? cache : cache;
+  if (!result) return "";
+  const childCache = result.kind === ThemeScope ? cache.scopes.get(result) ?? cache : cache;
   let out = "";
-  for (const child of node.children) {
+  for (const child of result.children) {
+    // Scaffold lays out widget children only; its text children never paint.
+    if (result.kind === "scaffold" && (typeof child === "string" || typeof child === "number")) continue;
     if (typeof child === "string" || typeof child === "number") out += String(child);
     else if (isWidgetNode(child)) out += deepTextContent(childCache, asNode(child));
   }
