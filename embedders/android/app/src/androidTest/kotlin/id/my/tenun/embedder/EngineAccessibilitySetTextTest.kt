@@ -29,7 +29,9 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class EngineAccessibilitySetTextTest {
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
-    private enum class ValuePaint { NORMAL, SUBSTITUTED, OMITTED, EMPTY, CLIPPED_PLACEHOLDER, VISIBLE_PLACEHOLDER }
+    private enum class ValuePaint {
+        NORMAL, SUBSTITUTED, OMITTED, EMPTY, CLIPPED_PLACEHOLDER, BLANK_VALUE, BLANK_PLACEHOLDER, VISIBLE_PLACEHOLDER
+    }
 
     private fun bundle(
         hasOwner: Boolean = true,
@@ -51,6 +53,11 @@ class EngineAccessibilitySetTextTest {
           if (valuePaint === 'CLIPPED_PLACEHOLDER') {
             input.w = 40;
             input.placeholder = '😀'; // 19.04 units, with only 16 available.
+          } else if (valuePaint === 'BLANK_VALUE') {
+            input.text = ' ';
+            input.selection = {base:1, extent:1};
+          } else if (valuePaint === 'BLANK_PLACEHOLDER') {
+            input.placeholder = ' ';
           } else if (valuePaint === 'VISIBLE_PLACEHOLDER') {
             input.placeholder = 'Plan';
           } else if (($replaceLabelCueOnFocus || $replaceOutlineCueOnFocus) && valuePaint !== 'EMPTY') {
@@ -83,6 +90,8 @@ class EngineAccessibilitySetTextTest {
             }
             if ($changeRecordOutlineOnFocus || $replaceLabelCueOnFocus || $replaceOutlineCueOnFocus || valuePaint === 'VISIBLE_PLACEHOLDER') {
               var focusColor = '#4455cc', foreground = '#222222';
+              // The blank op agrees with the old label's red cue, but draws no ink.
+              if (valuePaint === 'BLANK_VALUE' || valuePaint === 'BLANK_PLACEHOLDER') foreground = '#ff0000';
               var clip = {x:22,y:22,w:input.w-24,h:60};
               input.outlineColors = {resting:'#80859a', focused:focusColor};
               scene.ops = [
@@ -94,7 +103,7 @@ class EngineAccessibilitySetTextTest {
               ];
               if ($changeRecordOutlineOnFocus) scene.ops.unshift(
                 {op:'outline', x:10, y:20, w:input.w, h:64, r:0, width:1, color:input.focused ? '#00ff00' : '#ff0000'});
-              var shown = input.text || (valuePaint === 'VISIBLE_PLACEHOLDER' ? input.placeholder : '');
+              var shown = input.text || (valuePaint === 'CLIPPED_PLACEHOLDER' ? '' : input.placeholder);
               if (shown && valuePaint !== 'OMITTED') scene.ops.push(
                 {op:'text', x:22, y:66.08, size:17, weight:400, clip:clip,
                   text:valuePaint === 'SUBSTITUTED' ? 'Caption' : shown,
@@ -395,28 +404,41 @@ class EngineAccessibilitySetTextTest {
     @Test
     fun ownerlessSetTextRequiresReacquisitionWhenLabelHasNoForegroundWitness() {
         instrumentation.runOnMainSync {
-            for (paint in listOf(ValuePaint.EMPTY, ValuePaint.CLIPPED_PLACEHOLDER)) {
+            for (paint in listOf(ValuePaint.EMPTY, ValuePaint.CLIPPED_PLACEHOLDER, ValuePaint.BLANK_VALUE, ValuePaint.BLANK_PLACEHOLDER)) {
                 val engine = TenunEngine(bundle(hasOwner = false, replaceLabelCueOnFocus = true, valuePaint = paint))
                 val view = TenunSurfaceView(instrumentation.targetContext)
                 try {
                     view.layout(0, 0, 320, 480)
                     view.engine = engine
                     val provider = view.accessibilityNodeProvider!!
-                    fun labelPaint() = view.committedSceneForTest().first!!.ops
-                        .filterIsInstance<DisplayListScene.Op.TextOp>().single().text
+                    fun textPaint() = view.committedSceneForTest().first!!.ops
+                        .filterIsInstance<DisplayListScene.Op.TextOp>().map { it.text }
                     val (old, info) = findNodeByLabel(provider, "Title")
                     assertTrue(info.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT })
-                    val label = labelPaint()
+                    val restingPaint = textPaint()
+                    val label = restingPaint.first()
+                    val blank = paint == ValuePaint.BLANK_VALUE || paint == ValuePaint.BLANK_PLACEHOLDER
                     assertEquals("#ff0000", label.color)
-                    assertEquals(if (paint == ValuePaint.EMPTY) null else "😀", descriptorOf(view, "title").placeholder)
+                    assertEquals(if (blank) listOf(" " to label.color) else emptyList(),
+                        restingPaint.drop(1).map { it.text to it.color })
+                    val originalText = if (paint == ValuePaint.BLANK_VALUE) " " else ""
+                    val originalPlaceholder = when (paint) {
+                        ValuePaint.CLIPPED_PLACEHOLDER -> "😀"
+                        ValuePaint.BLANK_PLACEHOLDER -> " "
+                        else -> null
+                    }
+                    assertEquals(originalText, descriptorOf(view, "title").text)
+                    assertEquals(originalPlaceholder, descriptorOf(view, "title").placeholder)
                     assertFalse("$paint has no foreground witness",
                         provider.performAction(old, AccessibilityNodeInfo.ACTION_SET_TEXT, setTextArguments("wrong record")))
                     assertTrue("the focus tap committed", descriptorOf(view, "title").focused)
-                    assertEquals(label.copy(color = "#4455cc"), labelPaint())
-                    assertEquals("", descriptorOf(view, "title").text)
-                    assertEquals("$paint must not dispatch TEXT_EDIT", "0", engine.dispatchActionResult("TEST_EDIT_COUNT"))
+                    assertEquals(listOf(label.copy(color = "#4455cc")) + restingPaint.drop(1), textPaint())
+                    assertEquals(originalText, descriptorOf(view, "title").text)
                     assertNull(provider.createAccessibilityNodeInfo(old))
-                    val (fresh, _) = findNodeByLabel(provider, "Title")
+                    assertFalse(provider.performAction(old, AccessibilityNodeInfo.ACTION_SET_TEXT, setTextArguments("stale")))
+                    assertEquals("$paint must not dispatch TEXT_EDIT", "0", engine.dispatchActionResult("TEST_EDIT_COUNT"))
+                    val (fresh, focusedInfo) = findNodeByLabel(provider, "Title")
+                    assertTrue(focusedInfo.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT })
                     assertTrue(provider.performAction(fresh, AccessibilityNodeInfo.ACTION_SET_TEXT, setTextArguments("safe edit")))
                     assertEquals("safe edit", descriptorOf(view, "title").text)
                     assertEquals("1", engine.dispatchActionResult("TEST_EDIT_COUNT"))

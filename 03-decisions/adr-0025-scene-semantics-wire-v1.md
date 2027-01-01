@@ -64,7 +64,11 @@ against it.
    and value must match their emitted windows at wire precision, including
    whether value paint is expected at all. An unfocused label can only change
    color if visible, verified value or placeholder paint witnesses its
-   foreground. Empty or fully clipped paint cannot witness it. The optional
+   foreground. Empty or blank windows (including nonbreaking spaces and
+   zero-width format characters), zero-size or fully clipped text, and
+   foregrounds with zero alpha or the same RGB as the fill or scene
+   background cannot witness it. The value/placeholder paint itself stays
+   exact, even when blank. The optional
    `placeholder` string identifies placeholder paint; the optional
    `outlineColors` pair declares the resting and focused palette roles and
    must stay unchanged across focus. Without these witnesses, the host

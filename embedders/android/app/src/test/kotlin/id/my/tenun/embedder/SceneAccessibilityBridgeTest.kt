@@ -474,6 +474,82 @@ class SceneAccessibilityBridgeTest {
     }
 
     @Test
+    fun ownerlessFocusCannotUseInvisibleValuePaintAsAForegroundWitness() {
+        val foreground = "#1b243b"
+        val focusedColor = "#4059b8"
+        fun scene(
+            focused: Boolean,
+            value: String = "Go",
+            asPlaceholder: Boolean = false,
+            window: String = value,
+            color: String = foreground,
+            fillColor: String = "#ffffff",
+            background: String = "#101014",
+            width: Double = 57.6,
+            height: Double = 60.0,
+            valueWidth: Float = (width - 24).toFloat(),
+            valueHeight: Float = (height - 4).coerceAtLeast(0.0).toFloat(),
+            size: Float = minOf(17.0, height / 3).toFloat()
+        ): DisplayListScene {
+            val text = if (asPlaceholder) "" else value
+            val field = node("title", role = "textfield", pressTapId = 0).copy(
+                x = 10f, y = 30f, w = width.toFloat(), h = height.toFloat(), value = text,
+                focused = focused, pressIsFocus = true
+            )
+            val input = TextInputDescriptor(field.id, 10.0, 30.0, width, height, text,
+                TextInputSelection(0, 0), null, focused, if (focused) 1 else 0, 0, "text", "done", false, "T",
+                placeholder = value.takeIf { asPlaceholder },
+                outlineColors = TextInputDescriptor.OutlineColors("#80859a", focusedColor))
+            val fill = DisplayListScene.Rect(10f, 30f, width.toFloat(), height.toFloat(),
+                minOf(8.0, width / 2, height / 2).toFloat(), fillColor, false, 3f, null, 0f)
+            val clip = DisplayListScene.Clip(22f, (30 + minOf(2.0, height / 2)).toFloat(),
+                (width - 24).toFloat(), (height - 4).coerceAtLeast(0.0).toFloat())
+            val baseline = 30 + height * 0.72
+            val expectedSize = minOf(17.0, height / 3)
+            val ops = buildList {
+                add(DisplayListScene.Op.RectOp(fill))
+                add(DisplayListScene.Op.RectOp(fill.copy(stroked = true, strokeWidth = if (focused) 2f else 1f,
+                    color = if (focused) focusedColor else "#80859a")))
+                add(DisplayListScene.Op.TextOp(DisplayListScene.Text(22f, (30 + minOf(height, 17.0)).toFloat(),
+                    if (expectedSize * 0.56 <= clip.w) "T" else "", minOf(12.0, expectedSize).toFloat(), 500,
+                    if (focused) focusedColor else color, clip = clip)))
+                add(DisplayListScene.Op.TextOp(DisplayListScene.Text(22f, baseline.toFloat(), window,
+                    size, 400, color, clip = clip.copy(w = valueWidth, h = valueHeight))))
+                if (focused) add(DisplayListScene.Op.LineOp(22f, maxOf(30.0, baseline - expectedSize).toFloat(),
+                    22f, minOf(30 + height, baseline + 2).toFloat(), focusedColor, 1f))
+                add(DisplayListScene.Op.TextInputOp(input))
+            }
+            return DisplayListScene(320f, 480f, background, ops, emptyList(), semantics = SceneSemantics(listOf(field)))
+        }
+        fun continues(before: DisplayListScene, after: DisplayListScene) =
+            after.isOwnerlessFocusResponseTo(before, before.semantics!!.nodes.single())
+        fun rejects(reason: String, pair: (Boolean) -> DisplayListScene) =
+            assertFalse(reason, continues(pair(false), pair(true)))
+
+        assertTrue("visible value is the control", continues(scene(false), scene(true)))
+        assertTrue("mixed whitespace with real text can witness",
+            continues(scene(false, value = " A "), scene(true, value = " A ")))
+        for (blank in listOf(" ", "\u00a0", "\u200b", "\u00a0\u200d\ufeff", "\ufe0f", "\u2800")) {
+            for (asPlaceholder in listOf(false, true)) {
+                rejects("blank window $blank cannot witness, placeholder=$asPlaceholder") {
+                    scene(it, value = blank, asPlaceholder = asPlaceholder)
+                }
+            }
+        }
+        rejects("only the emitted window counts, even if the full value contains ink") {
+            scene(it, value = "   A", window = "   ")
+        }
+        for (color in listOf("#001b243b", "#00000000", "transparent", "#80FFFFFF", "#ff101014")) {
+            rejects("invisible or non-palette foreground $color cannot witness") { scene(it, color = color) }
+        }
+        // Deliberately within textAt's float tolerance. Each op used to
+        // be recognized as canonical even though Android paints no ink.
+        rejects("zero-height clip") { scene(it, height = 4.0005, valueHeight = 0f) }
+        rejects("zero-width clip") { scene(it, width = 24.0005, height = 0.0015, value = "G", valueWidth = 0f) }
+        rejects("zero-size text") { scene(it, height = 0.002, size = 0f) }
+    }
+
+    @Test
     fun missingOwnerCannotProveContinuityEvenWithTheSameNamedButton() {
         val state = SemanticsBridgeState()
         val action = node("go", role = "button", label = "Go", pressTapId = 0)

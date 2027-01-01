@@ -72,7 +72,7 @@ status: accepted
 | 03-decisions/adr-0022-m0-gates-blocked-on-device-availability.md | 4a115de9285c3f4b4ad2a917fc9037302633dc7e5a940efa72aadfb431383440 |
 | 03-decisions/adr-0023-android-device-unblocks-android-half-evidence.md | 705502479067cd4581b7c92072439b6bcf588eea122829de1978a3ebeb49149a |
 | 03-decisions/adr-0024-semantic-color-slots-before-widget-freeze.md | 1f1a0b7d89c0d297f6a1359d9562c0c9a37bfa6e589d45b25d37d16e414ecc35 |
-| 03-decisions/adr-0025-scene-semantics-wire-v1.md | 1202c271e6b293db8f150c4bf411158086f4cbdff7686a1662e58fd726554021 |
+| 03-decisions/adr-0025-scene-semantics-wire-v1.md | 2b17ec32d4e4fcfffc9f6e9ce85c3babc5fec21b33067c0228dcde99c6d5ab37 |
 | 03-decisions/adr-0026-staged-skia-adoption.md | f9da28ccac0a4a97f0a9f3ca2a18d107387c06a34090811d342e73c9e5f1b446 |
 | 03-decisions/adr-0027-companion-connectivity-capabilities.md | ec5e35766d31467a00266df27ff2821b507e290f5e10e1def3271fab846a29f9 |
 | 03-decisions/adr-0028-desktop-pilot-carve-out.md | 31bee255567cfe55804a6fbeffc5a3a06cf10bfd7d7236c308ead5b55898247f |

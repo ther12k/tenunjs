@@ -336,10 +336,13 @@ data class DisplayListScene(
         val outlineColor = if (field.focused) outlineColors.focused else outlineColors.resting
         val focusWidth = if (field.focused) 2f else 1f
         if (outline.strokeWidth != focusWidth || outline.color != outlineColor) return
-        // Empty or fully clipped value/placeholder paint cannot witness an
-        // unfocused label's foreground. Leave that run exact, too.
-        val labelColor = if (field.focused) outlineColor else value?.color
-        if (label != null && label.color != labelColor) return
+        if (label != null) {
+            // A matching op can still draw no ink. In that case keep the
+            // run exact instead of treating the resting label as chrome.
+            val labelColor = if (field.focused) outlineColor else
+                value?.takeIf { it.canWitnessEditorForeground(fill.color) }?.color
+            if (label.color != labelColor) return
+        }
         if (caret != null) {
             val x = (textX + (extent - offset).coerceIn(0.0, innerWidth)).toFloat()
             if (!field.matchesAnchor(caret.fixed, caret.anchor, caret.anchorSize) ||
@@ -353,6 +356,38 @@ data class DisplayListScene(
         // The fill and value paint are not focus-dependent; keep them exact.
         this[index] = Op.RectOp(outline.copy(color = "", strokeWidth = 0f))
         if (label != null) this[labelIndex] = Op.TextOp(label.copy(color = ""))
+    }
+
+    private fun Text.canWitnessEditorForeground(fillColor: String): Boolean {
+        val bounds = clip ?: return false
+        if (!size.isFinite() || size <= 0f || bounds.x + bounds.w <= bounds.x || bounds.y + bounds.h <= bounds.y) {
+            return false
+        }
+        val foreground = color.editorArgb() ?: return false
+        val fill = fillColor.editorArgb() ?: return false
+        val backdrop = background.editorArgb() ?: return false
+        if (foreground ushr 24 == 0) return false
+        // Compare RGB, not spelling or alpha: blending the same RGB over
+        // itself need not produce ink. This test errs on reacquisition.
+        val rgb = foreground and RGB_MASK
+        if (rgb == (fill and RGB_MASK) || rgb == (backdrop and RGB_MASK)) return false
+        return text.codePoints().anyMatch { cp ->
+            !Character.isWhitespace(cp) && !Character.isSpaceChar(cp) && !Character.isISOControl(cp) &&
+                Character.getType(cp) != Character.FORMAT.toInt() &&
+                // Default-ignorable marks/fillers not covered by FORMAT,
+                // plus the blank braille cell. Test the window, not the descriptor.
+                cp != 0x034f && cp !in 0x115f..0x1160 && cp !in 0x17b4..0x17b5 &&
+                cp !in 0x180b..0x180f && cp != 0x2800 && cp != 0x3164 && cp != 0xffa0 &&
+                cp !in 0xfe00..0xfe0f && cp !in 0xe0000..0xe0fff
+        }
+    }
+
+    // Use the renderer's palette format (#RRGGBB or Android #AARRGGBB)
+    // for witness proof. Other color spellings keep paint exact.
+    private fun String.editorArgb(): Int? {
+        if (!EDITOR_HEX_COLOR.matches(this)) return null
+        val argb = substring(1).toLong(16).toInt()
+        return if (length == 7) argb or (0xff shl 24) else argb
     }
 
     private data class EditorTextWindow(val text: String, val x: Double)
@@ -418,6 +453,8 @@ data class DisplayListScene(
         /** Scene `version` this host understands; higher versions are contract violations. */
         const val SUPPORTED_SCENE_VERSION = 1
         private const val EDITOR_CHAR_WIDTH_FACTOR = 0.56 // packages/widgets/src/display-list.ts
+        private const val RGB_MASK = 0x00ff_ffff
+        private val EDITOR_HEX_COLOR = Regex("#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?")
 
         private fun textClip(op: JSONObject): Clip? {
             if (!op.has("clip")) return null
