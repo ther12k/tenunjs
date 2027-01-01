@@ -1141,10 +1141,16 @@ function scopedComponentCache(parent: ComponentCache, scope: AnyNode): Component
   return cache;
 }
 
+/** String host kinds this engine actually lays out; anything else is malformed. */
+const KNOWN_HOST_KINDS: ReadonlySet<string> = new Set([
+  "text", "button", "card", "column", "row", "app-bar", "spacer", "scaffold",
+]);
+
 function isWidgetNode(child: WidgetChild): child is WidgetNode {
   if (typeof child !== "object" || child === null || Array.isArray(child)) return false;
   const node = child as { kind?: unknown; key?: unknown; props?: unknown; children?: unknown };
-  const kindOk = typeof node.kind === "string" || typeof node.kind === "symbol" || typeof node.kind === "function";
+  const kindOk = (typeof node.kind === "string" && KNOWN_HOST_KINDS.has(node.kind))
+    || typeof node.kind === "symbol" || typeof node.kind === "function";
   const keyOk = node.key === undefined || node.key === null || typeof node.key === "string" || typeof node.key === "number";
   const propsOk = typeof node.props === "object" && node.props !== null && !Array.isArray(node.props);
   return kindOk && keyOk && propsOk && Array.isArray(node.children);

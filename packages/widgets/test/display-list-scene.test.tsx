@@ -301,6 +301,16 @@ describe("function components resolve once per render (measure and place share o
     }
   });
 
+  test("an unknown host kind fails INVALID_TREE uniformly at root, return, and child", () => {
+    const unknown = { kind: "bogus-kind", props: {}, children: [] } as unknown as WidgetNode;
+    expect(() => layoutScreen(theme, unknown, 320)).toThrow(/INVALID_TREE|root widget node/);
+    function Bad(): WidgetNode { return unknown; }
+    expect(() => layoutScreen(theme, jsx(Card, { children: jsx(Bad, {}) }), 320))
+      .toThrow(/must return a widget node or null/);
+    expect(() => layoutScreen(theme, jsx(Card, { children: unknown }), 320))
+      .toThrow(/widget child must be a widget node/);
+  });
+
   test("a root function must resolve to a widget node", () => {
     function Hidden(): null { return null; }
     expect(() => layoutScreen(theme, jsx(Hidden, {}), 320)).toThrow(/root widget cannot resolve to null/);
