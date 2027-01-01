@@ -184,7 +184,7 @@ class SceneAccessibilityBridgeTest {
     fun ownerlessFocusResponseCanFinishOnlyTheInFlightEdit() {
         val field = node("title", role = "textfield", label = "Title", value = "A", pressTapId = 0).copy(pressIsFocus = true)
         val input = TextInputDescriptor(
-            id = field.id, x = field.x, y = field.y, w = field.w, h = field.h, text = "A",
+            id = field.id, x = field.x.toDouble(), y = field.y.toDouble(), w = field.w.toDouble(), h = field.h.toDouble(), text = "A",
             selection = TextInputSelection(0, 0), composing = null, focused = false,
             sessionId = 0, revision = 0, keyboardType = "text", returnAction = "done", readOnly = false, label = "Title"
         )
@@ -218,7 +218,7 @@ class SceneAccessibilityBridgeTest {
         val field = node("title", role = "textfield", value = "Same", pressTapId = 0, scroll = "record")
             .copy(x = 10f, y = 30f, w = 100f, h = 40f, pressIsFocus = true)
         val input = TextInputDescriptor(
-            field.id, field.x, field.y, field.w, field.h, "Same", TextInputSelection(4, 4), null,
+            field.id, 10.0, 30.0, 100.0, 40.0, "Same", TextInputSelection(4, 4), null,
             false, 0, 0, "text", "done", false, "Title"
         )
         val heading = DisplayListScene.Op.TextOp(DisplayListScene.Text(10f, 20f, "Record A", 14f, 500, "#ffffff"))
@@ -254,7 +254,7 @@ class SceneAccessibilityBridgeTest {
     fun ownerlessFocusDoesNotHidePaintOnlyChangesInsideTheFieldBounds() {
         val field = node("title", role = "textfield", value = "Record AB", pressTapId = 0)
             .copy(x = 10f, y = 30f, w = 100f, h = 40f, pressIsFocus = true)
-        val input = TextInputDescriptor(field.id, field.x, field.y, field.w, field.h, "Record AB",
+        val input = TextInputDescriptor(field.id, 10.0, 30.0, 100.0, 40.0, "Record AB",
             TextInputSelection(9, 9), null, false, 0, 0, "text", "done", false, "Title")
         val text = DisplayListScene.Op.TextOp(DisplayListScene.Text(22f, 60f, "Record A", 14f, 400, "#ffffff",
             clip = DisplayListScene.Clip(22f, 32f, 76f, 36f)))
@@ -279,7 +279,7 @@ class SceneAccessibilityBridgeTest {
         val field = node("title", role = "textfield", pressTapId = 0).copy(
             x = 10f, y = 30f, w = 100f, h = 40f, pressIsFocus = true
         )
-        val input = TextInputDescriptor(field.id, field.x, field.y, field.w, field.h, "",
+        val input = TextInputDescriptor(field.id, 10.0, 30.0, 100.0, 40.0, "",
             TextInputSelection(0, 0), null, false, 0, 0, "text", "done", false, "Title")
         val fill = DisplayListScene.Rect(10f, 30f, 100f, 40f, 8f, "#ffffff", false, 3f, null, 0f)
         val outline = fill.copy(stroked = true, strokeWidth = 1f, color = "#222222")
@@ -342,8 +342,8 @@ class SceneAccessibilityBridgeTest {
         val field = node("title", role = "textfield", pressTapId = 0).copy(
             x = 10f, y = 30f, w = 52f, h = 60f, pressIsFocus = true
         )
-        val input = TextInputDescriptor(field.id, field.x, field.y, field.w, field.h, "",
-            TextInputSelection(0, 0), null, false, 0, 0, "text", "done", false, "A😀BC")
+        val input = TextInputDescriptor(field.id, 10.0, 30.0, 52.0, 60.0, "",
+            TextInputSelection(0, 0), null, false, 0, 0, "text", "done", false, "A😀BC", placeholder = "Go")
         val fill = DisplayListScene.Rect(10f, 30f, 52f, 60f, 8f, "#ffffff", false, 3f, null, 0f)
         val outline = fill.copy(stroked = true, strokeWidth = 1f, color = "#80859a")
         val foreground = "#1b243b"
@@ -375,6 +375,80 @@ class SceneAccessibilityBridgeTest {
             assertFalse("a shared prefix is not the emitted label window: '$noncanonical'",
                 run(true, noncanonical).isOwnerlessFocusResponseTo(run(false, noncanonical), field))
         }
+    }
+
+    @Test
+    fun ownerlessFocusRequiresTheEmittedValueOrPlaceholderAtWirePrecision() {
+        // Matches placeTextField at width 57.6: the inner width is 33.6,
+        // exactly enough for Title, but the Float width rounds down.
+        fun scene(
+            focused: Boolean,
+            labelText: String = "Title",
+            labelColor: String = if (focused) "#4059b8" else "#1b243b",
+            valueText: String? = "Go",
+            valueColor: String = "#1b243b",
+            valueX: Double = 22.0,
+            inputText: String = "Go",
+            placeholder: String? = null,
+            selection: Int = inputText.length,
+            width: Double = 57.6
+        ): DisplayListScene {
+            val innerWidth = width - 24
+            val clip = """"clip":{"x":22,"y":32,"w":$innerWidth,"h":56}"""
+            val caretX = 22 + (selection * 17 * 0.56).let { it - maxOf(0.0, it - innerWidth + 1) }
+            return DisplayListScene.parse("""
+                {"tenun":"display-list","ops":[
+                  {"op":"rect","x":10,"y":30,"w":$width,"h":60,"r":8,"color":"#ffffff"},
+                  {"op":"outline","x":10,"y":30,"w":$width,"h":60,"r":8,"width":${if (focused) 2 else 1},
+                   "color":"${if (focused) "#4059b8" else "#80859a"}"},
+                  {"op":"text","x":22,"y":47,"size":12,"weight":500,"text":"$labelText","color":"$labelColor",$clip},
+                  ${if (valueText == null) "" else """{"op":"text","x":$valueX,"y":73.2,"size":17,"weight":400,
+                    "text":"$valueText","color":"$valueColor",$clip},"""}
+                  ${if (!focused) "" else """{"op":"line","x1":$caretX,"x2":$caretX,"y1":56.2,"y2":75.2,
+                    "width":1,"color":"#4059b8"},"""}
+                  {"op":"text-input","id":"title","x":10,"y":30,"w":$width,"h":60,"text":"$inputText",
+                   ${if (placeholder == null) "" else """"placeholder":"$placeholder","""}
+                   "selection":{"base":$selection,"extent":$selection},"composing":null,"focused":$focused,
+                   "sessionId":${if (focused) 1 else 0},"revision":0,"keyboardType":"text","returnAction":"done",
+                   "readOnly":false,"label":"Title"}
+                ],"semantics":{"semanticsVersion":1,"nodes":[{"id":"title","role":"textfield","value":"$inputText",
+                  "state":{"focused":$focused},"bounds":{"x":10,"y":30,"w":$width,"h":60},
+                  "actions":[{"name":"focus","tapId":0}]}]}}
+            """.trimIndent())!!
+        }
+        fun continues(before: DisplayListScene, after: DisplayListScene) =
+            after.isOwnerlessFocusResponseTo(before, before.semantics!!.nodes.single())
+
+        assertTrue("exactly fitting label is canonical", continues(scene(false), scene(true)))
+        assertFalse("an arbitrary prefix does not paint Title",
+            continues(scene(false, labelText = "Titl"), scene(true, labelText = "Titl")))
+        assertFalse("a caption cannot vouch for the unfocused label",
+            continues(scene(false, labelColor = "#ff0000", valueText = "Ad", valueColor = "#ff0000"),
+                scene(true, valueText = "Ad", valueColor = "#ff0000")))
+        assertFalse("a required value cannot be omitted",
+            continues(scene(false, labelColor = "#ff0000", valueText = null), scene(true, valueText = null)))
+        assertFalse("matching text at the wrong x is not the emitted value",
+            continues(scene(false, valueX = 23.0), scene(true, valueX = 23.0)))
+        assertTrue("clipped values can keep their full value in the descriptor",
+            continues(scene(false, inputText = "Go now", selection = 0, valueText = "Go "),
+                scene(true, inputText = "Go now", selection = 0, valueText = "Go ")))
+        assertFalse("focus that reveals a different window still requires reacquisition",
+            continues(scene(false, inputText = "Go now", valueText = "Go "),
+                scene(true, inputText = "Go now", selection = 4, valueText = "o n", valueX = 26.04)))
+        assertTrue("declared placeholder can vouch for the label",
+            continues(scene(false, inputText = "", placeholder = "Go"), scene(true, inputText = "", placeholder = "Go")))
+        assertFalse("an old descriptor cannot vouch for same-slot placeholder paint",
+            continues(scene(false, inputText = "", labelColor = "#ff0000", valueColor = "#ff0000"),
+                scene(true, inputText = "", valueColor = "#ff0000")))
+        assertFalse("substituted placeholder paint is not a foreground witness",
+            continues(scene(false, inputText = "", placeholder = "Go", labelColor = "#ff0000", valueText = "Ad", valueColor = "#ff0000"),
+                scene(true, inputText = "", placeholder = "Go", valueText = "Ad", valueColor = "#ff0000")))
+        assertFalse("a visible declared placeholder cannot be omitted",
+            continues(scene(false, inputText = "", placeholder = "Go", valueText = null),
+                scene(true, inputText = "", placeholder = "Go", valueText = null)))
+        assertTrue("an emoji wider than the available window legitimately emits no value op",
+            continues(scene(false, width = 40.0, inputText = "😀", selection = 0, labelText = "Ti", valueText = null),
+                scene(true, width = 40.0, inputText = "😀", selection = 0, labelText = "Ti", valueText = null)))
     }
 
     @Test

@@ -1715,7 +1715,7 @@ function placeTextField(ctx: InternalContext, rawProps: unknown, x: number, y: n
     selected = { x: left, y: textTop, w: right - left, h: Math.max(0, Math.min(h, size * 1.2)) };
     ctx.ops.push({ op: "rect", ...selected, r: 0, color: C.primaryContainer });
   }
-  const shown = descriptor.text || props.placeholder;
+  const shown = descriptor.text || descriptor.placeholder || "";
   const window = fieldTextWindow(shown, size, innerWidth, descriptor.text ? offset : 0);
   if (window.text && h > 0) {
     const text: TextOp = { op: "text", x: x + inset + window.x, y: baseline, text: window.text,

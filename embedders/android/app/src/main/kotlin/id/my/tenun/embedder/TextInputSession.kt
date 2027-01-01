@@ -58,10 +58,11 @@ fun imeActionFor(returnAction: String): Int = when (returnAction) {
 /** Required, nonpainting display-list operation. Ordinary paint ops draw the field. */
 data class TextInputDescriptor(
     val id: String,
-    val x: Float,
-    val y: Float,
-    val w: Float,
-    val h: Float,
+    // Keep JS wire precision for reproducing the editor's text windows.
+    val x: Double,
+    val y: Double,
+    val w: Double,
+    val h: Double,
     val text: String,
     val selection: TextInputSelection,
     val composing: TextInputComposition?,
@@ -74,7 +75,8 @@ data class TextInputDescriptor(
     val label: String,
     val fixed: Boolean = false,
     val anchor: String? = null,
-    val anchorSize: Float? = null
+    val anchorSize: Float? = null,
+    val placeholder: String? = null
 ) {
     fun value(): TextInputValue = TextInputValue(text, selection, composing)
 
@@ -98,13 +100,12 @@ data class TextInputDescriptor(
             fun invalid(message: String): Nothing = throw SceneContractException("text-input: $message")
             fun string(key: String): String = json.opt(key) as? String ?: invalid("$key must be a string")
             fun boolean(key: String): Boolean = json.opt(key) as? Boolean ?: invalid("$key must be a boolean")
-            fun finite(key: String, nonnegative: Boolean = false): Float {
+            fun finite(key: String, nonnegative: Boolean = false): Double {
                 val value = (json.opt(key) as? Number)?.toDouble() ?: invalid("$key must be a number")
-                val result = value.toFloat()
-                if (!value.isFinite() || !result.isFinite() || (nonnegative && value < 0)) {
+                if (!value.isFinite() || !value.toFloat().isFinite() || (nonnegative && value < 0)) {
                     invalid("$key must be finite${if (nonnegative) " and nonnegative" else ""}")
                 }
-                return result
+                return value
             }
             fun integer(source: JSONObject, key: String, maximum: Long = MAX_SAFE_INTEGER): Long {
                 val value = (source.opt(key) as? Number)?.toDouble() ?: invalid("$key must be an integer")
@@ -153,7 +154,8 @@ data class TextInputDescriptor(
                 id, finite("x"), finite("y"), finite("w", true), finite("h", true),
                 text, selection, composing, focused, sessionId, revision, keyboardType,
                 returnAction, readOnly, string("label"), fixed, anchor,
-                if (json.has("anchorSize")) finite("anchorSize", true) else null
+                if (json.has("anchorSize")) finite("anchorSize", true).toFloat() else null,
+                if (json.has("placeholder")) string("placeholder") else null
             )
         }
     }

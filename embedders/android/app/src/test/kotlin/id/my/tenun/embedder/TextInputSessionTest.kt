@@ -56,6 +56,7 @@ class TextInputSessionTest {
             { it.remove("label") }, { it.remove("composing") }, { it.put("id", "") },
             { it.put("id", "\t \uFEFF") }, { it.put("op", "text") },
             { it.put("text", 123) }, { it.put("focused", "true") },
+            { it.put("placeholder", 123) }, { it.put("placeholder", JSONObject.NULL) },
             { it.put("text", "line\nbreak") }, { it.put("text", "line\rbreak") },
             { it.put("readOnly", true) }, { it.put("keyboardType", "password") },
             { it.put("returnAction", "send") }, { it.put("w", -1) },
@@ -130,7 +131,7 @@ class TextInputSessionTest {
         val initial = input()
         assertTrue(state.adopt(owner, initial))
         val token = state.token()!!
-        assertFalse(state.adopt(owner, initial.copy(w = 540f, y = 40f)))
+        assertFalse(state.adopt(owner, initial.copy(w = 540.0, y = 40.0)))
         assertTrue(state.accepts(token))
         val edited = initial.copy(text = "かな 😀", selection = TextInputSelection(5, 5), composing = null, revision = 1)
         assertFalse(state.adopt(owner, edited, ownEdit = true))
@@ -148,7 +149,7 @@ class TextInputSessionTest {
         val acknowledged = previous.copy(text = proposed.text, selection = proposed.selection,
             composing = proposed.composing, revision = previous.revision + 1)
         assertTrue(acknowledged.acknowledgesEdit(previous, proposed))
-        assertTrue(acknowledged.copy(x = 50f, w = 400f).acknowledgesEdit(previous, proposed))
+        assertTrue(acknowledged.copy(x = 50.0, w = 400.0).acknowledgesEdit(previous, proposed))
         for (changed in listOf(
             acknowledged.copy(id = "other"), acknowledged.copy(sessionId = 2),
             acknowledged.copy(revision = previous.revision), acknowledged.copy(revision = previous.revision + 2),
@@ -255,7 +256,7 @@ class TextInputSessionTest {
         assertTrue(state.adopt(owner, initial))
         val token = state.token()!!
         // Geometry change with unchanged revision/sessionId keeps the session intact
-        assertFalse(state.adopt(owner, initial.copy(w = 600f, h = 100f)))
+        assertFalse(state.adopt(owner, initial.copy(w = 600.0, h = 100.0)))
         assertTrue(state.accepts(token))
         assertEquals(initial.revision, state.current!!.revision)
         assertEquals(initial.sessionId, state.current!!.sessionId)

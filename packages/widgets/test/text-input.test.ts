@@ -104,7 +104,7 @@ describe("TN-160 text input boundary", () => {
       { composing: undefined }, { focused: true, sessionId: 0 }, { focused: false },
       { sessionId: Number.MAX_SAFE_INTEGER + 1 }, { revision: -1 }, { revision: 1.2 },
       { readOnly: true }, { keyboardType: "password" }, { returnAction: "send" },
-      { label: null }, { fixed: 1 }, { anchor: "left" }, { anchorSize: Infinity },
+      { label: null }, { placeholder: null }, { placeholder: 7 }, { fixed: 1 }, { anchor: "left" }, { anchorSize: Infinity },
     ]) {
       expectCode(() => validateTextInputOp({ ...descriptor(), ...patch }), "INVALID_TEXT_INPUT");
       expect(textInputContractError({ ...descriptor(), ...patch })).not.toBe(null);
@@ -206,6 +206,24 @@ describe("TN-160 ordinary TextField lowering", () => {
     expect(texts).toHaveLength(2);
     for (const text of texts) {
       expect(text.clip).toEqual({ x: 12, y: 2, w: 66, h: 68 });
+    }
+  });
+
+  test("fractional field bounds preserve the label and identify the emitted placeholder", () => {
+    const layout = (value: string, focused: boolean) => layoutScreen(theme,
+      jsx(SizedBox, { width: 57.6, height: 60,
+        child: jsx(TextField, { id: "title", label: "Title", placeholder: "Go now", value, onChanged: () => undefined }) }),
+      320, focused ? { active: { id: "title", sessionId: 1, revision: 0, text: value,
+        selection: { base: value.length, extent: value.length }, composing: null }, focus: () => undefined } : undefined);
+    for (const focused of [false, true]) {
+      for (const value of ["", "OK"]) {
+        const { scene } = layout(value, focused);
+        const input = scene.ops.find((op) => op.op === "text-input");
+        expect(input).toMatchObject({ w: 57.6, h: 60, label: "Title", placeholder: "Go now", text: value, focused });
+        expect(validateTextInputOp(input).placeholder).toBe("Go now");
+        const text = scene.ops.filter((op) => op.op === "text");
+        expect(text.map((op) => op.text)).toEqual(["Title", value || "Go "]);
+      }
     }
   });
 

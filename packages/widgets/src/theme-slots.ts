@@ -120,7 +120,7 @@ type NonColorField = "op" | "x" | "y" | "w" | "h" | "r" | "shadow" |
   "width" | "text" | "size" | "weight" | "align" | "cx" | "cy" | "progress" |
   "x1" | "y1" | "x2" | "y2" | "fixed" | "anchor" | "anchorSize" |
   "id" | "selection" | "composing" | "focused" | "sessionId" | "revision" |
-  "keyboardType" | "returnAction" | "readOnly" | "label" | "clip" |
+  "keyboardType" | "returnAction" | "readOnly" | "label" | "placeholder" | "clip" |
   "contentHeight" | "ops";
 type AllKeys<T> = T extends unknown ? keyof T : never;
 type AssertNever<T extends never> = T;

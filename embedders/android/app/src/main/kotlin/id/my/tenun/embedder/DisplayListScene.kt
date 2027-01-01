@@ -281,18 +281,23 @@ data class DisplayListScene(
      */
     private fun MutableList<Op>.normalizeEditorChrome(field: TextInputDescriptor) {
         if (field.composing != null || (field.focused && field.selection.base != field.selection.extent)) return
-        val inset = minOf(12f, field.w / 2f)
-        val verticalInset = minOf(2f, field.h / 2f)
+        val inset = minOf(12.0, field.w / 2)
+        val verticalInset = minOf(2.0, field.h / 2)
         val innerWidth = field.w - 2 * inset
-        val valueSize = minOf(17f, field.h / 3f)
-        val baseline = field.y + minOf(field.h, if (field.label.isNotEmpty()) field.h * 0.72f else field.h / 2f + valueSize * 0.36f)
-        val clip = Clip(field.x + inset, field.y + verticalInset, innerWidth, field.h - 2 * verticalInset)
+        val valueSize = minOf(17.0, field.h / 3)
+        val baseline = field.y + minOf(field.h, if (field.label.isNotEmpty()) field.h * 0.72 else field.h / 2 + valueSize * 0.36)
+        val textX = field.x + inset
+        val clip = Clip(textX.toFloat(), (field.y + verticalInset).toFloat(), innerWidth.toFloat(),
+            (field.h - 2 * verticalInset).toFloat())
+        val extent = field.selection.extent * valueSize * EDITOR_CHAR_WIDTH_FACTOR
+        val offset = if (field.focused) maxOf(0.0, extent - innerWidth + 1) else 0.0
         var index = lastIndex
-        fun textAt(weight: Int, size: Float, y: Float): Text? {
+        fun textAt(weight: Int, size: Double, y: Double, window: EditorTextWindow): Text? {
             val text = (getOrNull(index) as? Op.TextOp)?.text ?: return null
             val bounds = text.clip ?: return null
             return text.takeIf {
-                it.weight == weight && it.size.near(size) && it.y.near(y) && it.width == null && it.align == null &&
+                it.text == window.text && it.x.near((textX + window.x).toFloat()) && it.weight == weight &&
+                    it.size.near(size.toFloat()) && it.y.near(y.toFloat()) && it.width == null && it.align == null &&
                     field.matchesAnchor(it.fixed, it.anchor, it.anchorSize) &&
                     bounds.x.near(clip.x) && bounds.y.near(clip.y) && bounds.w.near(clip.w) && bounds.h.near(clip.h)
             }
@@ -303,20 +308,24 @@ data class DisplayListScene(
             index--
             line
         } else null
-        // The value/placeholder stays exact, but also witnesses the theme
-        // foreground used by an unfocused label in this same paint run.
-        val value = textAt(400, valueSize, baseline)
-        if (value != null) index--
+        // Require the actual value/placeholder window before using its
+        // foreground. Old descriptors cannot vouch for any placeholder:
+        // leave unexpected paint exact rather than consuming its slot.
+        val shown = field.text.ifEmpty { field.placeholder.orEmpty() }
+        val valueWindow = editorTextWindow(shown, valueSize, innerWidth, if (field.text.isEmpty()) 0.0 else offset)
+        val value = if (valueWindow.text.isNotEmpty() && field.h > 0) {
+            (textAt(400, valueSize, baseline, valueWindow) ?: return).also { index-- }
+        } else null
         val labelIndex = index
-        val label = if (field.label.isNotEmpty() && innerWidth > 0f && field.h > 0f) {
-            textAt(500, minOf(12f, valueSize), field.y + minOf(field.h, 17f))?.takeIf {
-                it.x.near(clip.x) && it.text == field.visibleLabelWindow()
-            } ?: return
+        val label = if (field.label.isNotEmpty() && innerWidth > 0 && field.h > 0) {
+            val labelSize = minOf(12.0, valueSize)
+            textAt(500, labelSize, field.y + minOf(field.h, 17.0),
+                editorTextWindow(field.label, labelSize, innerWidth)) ?: return
         } else null
         if (label != null) index--
         val outline = (getOrNull(index) as? Op.RectOp)?.rect ?: return
         val fill = (getOrNull(index - 1) as? Op.RectOp)?.rect ?: return
-        val radius = minOf(8f, field.w / 2f, field.h / 2f)
+        val radius = minOf(8.0, field.w / 2, field.h / 2).toFloat()
         if (!fill.isEditorBox(field, radius) || fill.stroked ||
             !outline.isEditorBox(field, radius) || !outline.stroked
         ) return
@@ -326,14 +335,12 @@ data class DisplayListScene(
         val labelColor = if (field.focused) outline.color else value?.color
         if (label != null && labelColor != null && label.color != labelColor) return
         if (caret != null) {
-            // Match placeTextField's UTF-16 text advance and caret reveal.
-            val extent = field.selection.extent * valueSize * EDITOR_CHAR_WIDTH_FACTOR.toFloat()
-            val offset = maxOf(0f, extent - innerWidth + 1f)
-            val x = clip.x + (extent - offset).coerceIn(0f, innerWidth)
+            val x = (textX + (extent - offset).coerceIn(0.0, innerWidth)).toFloat()
             if (!field.matchesAnchor(caret.fixed, caret.anchor, caret.anchorSize) ||
                 caret.strokeWidth != 1f || caret.color != outline.color ||
                 !caret.x1.near(x) || caret.x1 != caret.x2 ||
-                !caret.y1.near(maxOf(field.y, baseline - valueSize)) || !caret.y2.near(minOf(field.y + field.h, baseline + 2f))
+                !caret.y1.near(maxOf(field.y, baseline - valueSize).toFloat()) ||
+                !caret.y2.near(minOf(field.y + field.h, baseline + 2).toFloat())
             ) return
             removeAt(lastIndex)
         }
@@ -343,24 +350,32 @@ data class DisplayListScene(
         if (label != null) this[labelIndex] = Op.TextOp(label.copy(color = ""))
     }
 
-    private fun TextInputDescriptor.visibleLabelWindow(): String {
-        val width = w.toDouble() - 2 * minOf(12.0, w.toDouble() / 2.0)
-        val size = minOf(12.0, h.toDouble() / 3.0)
-        // fieldTextWindow iterates code points, but measures UTF-16 units.
-        // Use the JS accumulation order, without accepting arbitrary prefixes.
-        var end = 0
+    private data class EditorTextWindow(val text: String, val x: Double)
+
+    /** Same arithmetic and iteration order as fieldTextWindow in display-list.ts. */
+    private fun editorTextWindow(text: String, size: Double, width: Double, offset: Double = 0.0): EditorTextWindow {
         var cursor = 0.0
-        while (end < label.length) {
-            val units = Character.charCount(label.codePointAt(end))
-            cursor += units * size * EDITOR_CHAR_WIDTH_FACTOR
-            if (cursor > width) break
-            end += units
+        var x = 0.0
+        val visible = StringBuilder()
+        var i = 0
+        while (i < text.length) {
+            // JS iterates code points, but measures UTF-16 units.
+            val units = Character.charCount(text.codePointAt(i))
+            val advance = units * size * EDITOR_CHAR_WIDTH_FACTOR
+            if (cursor >= offset && cursor + advance <= offset + width) {
+                if (visible.isEmpty()) x = cursor - offset
+                visible.append(text, i, i + units)
+            }
+            cursor += advance
+            if (cursor > offset + width) break
+            i += units
         }
-        return label.substring(0, end)
+        return EditorTextWindow(visible.toString(), x)
     }
 
     private fun Rect.isEditorBox(field: TextInputDescriptor, radius: Float): Boolean =
-        x == field.x && y == field.y && w == field.w && h == field.h && this.radius.near(radius) &&
+        x == field.x.toFloat() && y == field.y.toFloat() && w == field.w.toFloat() && h == field.h.toFloat() &&
+            this.radius.near(radius) &&
             shadow == 0f && colorTo == null && field.matchesAnchor(fixed, anchor, anchorSize)
 
     private fun TextInputDescriptor.matchesAnchor(fixed: Boolean, anchor: String?, anchorSize: Float?): Boolean =

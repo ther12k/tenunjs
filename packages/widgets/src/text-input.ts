@@ -47,6 +47,8 @@ export interface TextInputOp extends FixedPosition, TextEditingValue {
   readonly returnAction: TextInputAction;
   readonly readOnly: boolean;
   readonly label: string;
+  /** Wire metadata for verifying empty-field paint; absent on older bundles. */
+  readonly placeholder?: string;
 }
 
 export interface TextInputIdentity {
@@ -207,9 +209,10 @@ export function validateTextInputOp(value: unknown): Readonly<TextInputOp> {
   if (!record(value)) fail(code, "text-input descriptor must be an object");
   const copy = { ...value };
   const { op, id, x, y, w, h, focused, sessionId, revision, keyboardType, returnAction, readOnly, label,
-    fixed, anchor, anchorSize } = copy;
+    placeholder, fixed, anchor, anchorSize } = copy;
   if (op !== "text-input" || typeof focused !== "boolean" || typeof readOnly !== "boolean" ||
-      typeof label !== "string" || (keyboardType !== "text" && keyboardType !== "number" && keyboardType !== "decimal") ||
+      typeof label !== "string" || (placeholder !== undefined && typeof placeholder !== "string") ||
+      (keyboardType !== "text" && keyboardType !== "number" && keyboardType !== "decimal") ||
       (returnAction !== "done" && returnAction !== "next")) {
     fail(code, "invalid text-input descriptor flags, label, or keyboard intent");
   }
@@ -233,6 +236,7 @@ export function validateTextInputOp(value: unknown): Readonly<TextInputOp> {
   }
   return Object.freeze({ op, id: identifier(id, code), x: x as number, y: y as number, w: w as number, h: h as number,
     ...state, focused, sessionId: sid, revision: rev, keyboardType, returnAction, readOnly, label,
+    ...(placeholder === undefined ? {} : { placeholder }),
     ...(fixed === undefined ? {} : { fixed }),
     ...(anchor === undefined ? {} : { anchor }),
     ...(anchorSize === undefined ? {} : { anchorSize }) });
@@ -284,5 +288,6 @@ export function textInputDescriptor(
     composing: echoed ? active.composing : null,
     focused, sessionId: focused ? active.sessionId : 0,
     revision: focused ? (echoed ? active.revision : nextTextRevision(active.revision)) : 0,
-    keyboardType: props.keyboardType, returnAction: props.inputAction, readOnly: props.readOnly, label: props.label });
+    keyboardType: props.keyboardType, returnAction: props.inputAction, readOnly: props.readOnly, label: props.label,
+    ...(props.placeholder ? { placeholder: props.placeholder } : {}) });
 }

@@ -29,6 +29,7 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class EngineAccessibilitySetTextTest {
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
+    private enum class ValuePaint { NORMAL, SUBSTITUTED, OMITTED }
 
     private fun bundle(
         hasOwner: Boolean = true,
@@ -36,7 +37,8 @@ class EngineAccessibilitySetTextTest {
         declaresFocus: Boolean = true,
         moveViewportOnFocus: Boolean = false,
         changeRecordOutlineOnFocus: Boolean = false,
-        replaceLabelCueOnFocus: Boolean = false
+        replaceLabelCueOnFocus: Boolean = false,
+        valuePaint: ValuePaint = ValuePaint.NORMAL
     ): ByteArray = """
         (function () {
           var nextSession = 1, routeEpoch = 1, generation = 0, accepted = 0, editCount = 0;
@@ -84,8 +86,11 @@ class EngineAccessibilitySetTextTest {
               ];
               if ($changeRecordOutlineOnFocus) scene.ops.unshift(
                 {op:'outline', x:10, y:20, w:280, h:64, r:0, width:1, color:input.focused ? '#00ff00' : '#ff0000'});
-              if (input.text) scene.ops.push(
-                {op:'text', x:22, y:66.08, size:17, text:input.text, weight:400, color:foreground, clip:clip});
+              var valuePaint = '${valuePaint.name}';
+              if (input.text && valuePaint !== 'OMITTED') scene.ops.push(
+                {op:'text', x:22, y:66.08, size:17, weight:400, clip:clip,
+                  text:valuePaint === 'SUBSTITUTED' ? 'Caption' : input.text,
+                  color:valuePaint === 'SUBSTITUTED' ? '#ff0000' : foreground});
               var caretX = 22 + input.selection.extent * 17 * 0.56;
               if (input.focused) scene.ops.push(
                 {op:'line', x1:caretX, x2:caretX, y1:49.08, y2:68.08, width:1, color:focusColor});
@@ -349,6 +354,32 @@ class EngineAccessibilitySetTextTest {
             } finally {
                 view.engine = null
                 engine.destroy()
+            }
+        }
+    }
+
+    @Test
+    fun ownerlessSetTextDoesNotEditWhenTheValuePaintIsSubstitutedOrMissing() {
+        instrumentation.runOnMainSync {
+            for (paint in listOf(ValuePaint.SUBSTITUTED, ValuePaint.OMITTED)) {
+                val engine = TenunEngine(bundle(hasOwner = false, replaceLabelCueOnFocus = true, valuePaint = paint))
+                val view = TenunSurfaceView(instrumentation.targetContext)
+                try {
+                    view.layout(0, 0, 320, 480)
+                    view.engine = engine
+                    val provider = view.accessibilityNodeProvider!!
+                    val (old, info) = findNodeByLabel(provider, "Title")
+                    assertTrue(info.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT })
+                    assertFalse("$paint must block continuation",
+                        provider.performAction(old, AccessibilityNodeInfo.ACTION_SET_TEXT, setTextArguments("wrong record")))
+                    assertTrue("the focus tap committed", descriptorOf(view, "title").focused)
+                    assertEquals("Same", descriptorOf(view, "title").text)
+                    assertEquals("$paint must not dispatch TEXT_EDIT", "0", engine.dispatchActionResult("TEST_EDIT_COUNT"))
+                    assertNull(provider.createAccessibilityNodeInfo(old))
+                } finally {
+                    view.engine = null
+                    engine.destroy()
+                }
             }
         }
     }
