@@ -25,7 +25,7 @@ against it.
 ## Decision
 
 1. **The projection rides the scene** as an optional top-level block
-   `scene.semantics = { semanticsVersion: 1, nodes: SemanticNode[] }` —
+   `scene.semantics = { semanticsVersion: 1, ownerId?: string, nodes: SemanticNode[] }` —
    the `scene.transition` precedent: hosts that predate it ignore an
    unknown field, so the wire change is additive and every existing
    bundle/host pairing keeps working. The block is present on every
@@ -42,13 +42,49 @@ against it.
    accessibility actions therefore run the identical typed controller
    actions touch runs (01-requirements/accessibility-requirements.md:16)
    with zero new dispatch verbs.
-4. **Stable ids, host-side generations.** Node ids are app-supplied
-   (`semanticsId` props, TextField ids) or bounds-derived
-   (`sem@x,y,w,h` — stable while geometry is stable, the ScrollView rule).
-   The scene carries NO epoch counter: the projection is a pure function
-   of the scene so identical layouts stay byte-identical across hosts
-   (browser/native parity gates depend on this); hosts pair stable ids
-   with their own commit counter for accessibility focus restoration.
+4. **Layout ids are not always action identities.** Node ids are app-supplied
+   (`semanticsId` props, TextField ids) or bounds-derived (`sem@…`).
+   The layout projection stays deterministic. The application runtime adds
+   an optional non-empty string `ownerId` (route + activation epoch).
+   It stays unchanged on ordinary renders and same-route navigation, and
+   changes when navigation, Back, or restore changes the route or restores
+   its mounted session. Hosts compare this value as an opaque string.
+   Android retires the whole virtual tree on an owner change, or on legacy
+   animated navigation with no owner. Across other accepted replacements,
+   actionable IDs survive only with a known owner and a stable explicit ID;
+   bounds-derived IDs identify slots, not targets. Apps must not reuse an
+   explicit ID for a different control within one owner. Exact acknowledged
+   replays are not replacements. Older hosts can ignore `ownerId`.
+   A known-owner explicit field supports one-shot `ACTION_SET_TEXT` via
+   its ordinary focus tap and the surviving handle. An ownerless explicit
+   field with a declared `focus` action also supports one-shot entry if
+   that tap's accepted response keeps the tap table, viewport, and
+   ordered paint unchanged except for the outline, label color, and caret
+   in the contiguous TextField paint run ending at its descriptor. The label
+   and value must match their emitted windows at wire precision, including
+   whether value paint is expected at all. An unfocused label can only change
+   color if visible, verified value or placeholder paint witnesses its
+   foreground. Empty or blank windows (including nonbreaking spaces and
+   zero-width format characters), zero-size or fully clipped text, and
+   foregrounds with zero alpha or the same RGB as the fill or scene
+   background cannot witness it. The value/placeholder paint itself stays
+   exact, even when blank. The optional
+   `placeholder` string identifies placeholder paint; the optional
+   `outlineColors` pair declares the resting and focused palette roles and
+   must stay unchanged across focus. Without these witnesses, the host
+   compares paint exactly. The focused caret and label must match the focused
+   outline role. Fill and other paint stay significant, even at the same
+   bounds. The response must also
+   make the expected semantic focus changes and adopt a fresh matching editor
+   session. If focus changes visible value paint (e.g. horizontal caret reveal),
+   the service must reacquire the focused field. Apps must not use `focus` to
+   navigate or replace the target. Identical wire output cannot prove
+   backing-record identity; use an owner or distinct IDs for distinct fields.
+   Only the current request may use the new session, and only while its scene
+   and viewport remain current; the original virtual handle stays retired. An unfocused
+   ownerless field with only a generic press, or a bounds-derived field,
+   requires focus and reacquisition first. If a focus response cannot
+   prove continuity, no text is applied and the attempt returns false.
 5. **Content-space tagging.** Nodes inside a scroll region carry the
    region id exactly as their taps do; hosts resolve bounds against the
    scroll offset.

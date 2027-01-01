@@ -151,9 +151,30 @@ describe("installHostHandoff — host protocol", () => {
     };
     const handoff = installHostHandoff({ app: wrapped, commit: (j: string) => committed.push(j) });
     const scene = JSON.parse(committed[0]!);
+    expect(scene).not.toHaveProperty("sceneGen");
+    expect(handoff.lastAcceptedScene()).toBeNull();
     expect(scene.taps.length).toBe(2); // button + wrapper chrome
     const backId = scene.taps[1].payload.id;
     expect(() => handoff.dispatch("tap", JSON.stringify({ id: backId }))).not.toThrow();
+  });
+
+  test("a partial ack adapter cannot opt in by returning a stamped scene", () => {
+    const base = counterApp();
+    const handoff = installHostHandoff({ app: {
+      render: () => {
+        const out = base.render();
+        return { ...out, scene: { ...out.scene, sceneGen: out.sceneGen } };
+      },
+      dispatch: (verb, payload) => base.dispatch(verb, payload),
+      exportState: () => base.exportState(),
+      stateSchema: () => base.stateSchema(),
+      route: () => base.route(),
+      acceptScene: (gen) => base.acceptScene(gen),
+    } });
+    expect(JSON.parse(handoff.lastScene()!)).not.toHaveProperty("sceneGen");
+    const reply = handoff.dispatch("__TENUN_SCENE_RESULT", '{"sceneGen":1,"status":"accepted"}');
+    expect(JSON.parse(reply).applied).toBe(false);
+    expect(base.acceptedSceneGen()).toBeUndefined();
   });
 
   test("rejected numeric edit republishes authority and restores wrapper chrome tap runs", () => {

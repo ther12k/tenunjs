@@ -165,27 +165,62 @@ describe("Gate A — Focus workout journey", () => {
   test("pause freezes the countdown, resume continues it, and skip ends it visibly", () => {
     const clock = fakeClock();
     const app = createWorkoutRuntime(WORKOUT_VIEWPORT, clock.options);
-    let scene = dispatch(app,
-      tapById(app.render().scene, completeAction(FOCUS_WORKOUT.entries[0]!.id, FOCUS_WORKOUT.entries[0]!.sets[0]!.id)));
+    const entry = FOCUS_WORKOUT.entries[0]!;
+    const firstSet = entry.sets[0]!.id;
+    const secondSet = entry.sets[1]!.id;
+    let scene = dispatch(app, tapById(app.render().scene, completeAction(entry.id, firstSet)));
     clock.advance(10_000);
-    scene = dispatch(app, tapById(scene, "rest.pause"));
+    scene = dispatch(app, tapById(scene, `rest.pause.${firstSet}`));
     let state = app.exportState().states["focus"] as Record<string, unknown>;
     expect(state.restPhase).toBe("paused");
     const frozen = (scene.ops.filter((op): op is RingOp => op.op === "ring")[0]!).progress;
     clock.advance(20_000);
     expect((app.render().scene.ops.filter((op): op is RingOp => op.op === "ring")[0]!).progress).toBeCloseTo(frozen, 5);
-    scene = dispatch(app, tapById(scene, "rest.resume"));
+    scene = dispatch(app, tapById(scene, `rest.resume.${firstSet}`));
     state = app.exportState().states["focus"] as Record<string, unknown>;
     expect(state.restPhase).toBe("running");
     clock.advance(REST_DURATION_MS);
     expect((app.exportState().states["focus"] as Record<string, unknown>).restPhase).toBe("idle");
     // Skip path on a fresh countdown.
-    scene = dispatch(app, tapById(app.render().scene,
-      completeAction(FOCUS_WORKOUT.entries[0]!.id, FOCUS_WORKOUT.entries[0]!.sets[1]!.id)));
-    scene = dispatch(app, tapById(scene, "rest.skip"));
+    scene = dispatch(app, tapById(app.render().scene, completeAction(entry.id, secondSet)));
+    scene = dispatch(app, tapById(scene, `rest.skip.${secondSet}`));
     expect((app.exportState().states["focus"] as Record<string, unknown>).restPhase).toBe("idle");
     expect(app.render().scene.semantics?.nodes.some((node) => node.role === "alert" &&
       node.label === "Rest complete — next set is ready")).toBe(true);
+  });
+
+  test("a cached rest action cannot resolve after the next set replaces the running countdown", () => {
+    const clock = fakeClock();
+    const app = createWorkoutRuntime(WORKOUT_VIEWPORT, clock.options);
+    const entry = FOCUS_WORKOUT.entries[0]!;
+    const first = dispatch(app, tapById(app.render().scene, completeAction(entry.id, entry.sets[0]!.id)));
+    const action = (scene: DisplayListScene, label: string) => {
+      const node = scene.semantics!.nodes.find((item) => item.label === label);
+      if (!node) throw new Error(`Missing ${label} control`);
+      return node;
+    };
+    const cachedSkip = action(first, "Skip");
+    expect(cachedSkip.id).toMatch(/^rest\.skip(?:\.|$)/); // exercise explicit IDs, not sem@ retirement
+    const cachedPause = action(first, "Pause");
+    const paused = dispatch(app, tapById(first, cachedPause.id));
+    const cachedResume = action(paused, "Resume");
+    const resumed = dispatch(app, tapById(paused, cachedResume.id));
+    clock.advance(1000);
+    expect(action(app.render().scene, "Skip").id).toBe(cachedSkip.id); // same countdown, including after pause/resume
+    expect(action(resumed, "Pause").id).toBe(cachedPause.id);
+
+    // Complete another set without ending the first rest; its Skip slot
+    // is reused under the exact same route owner and visible label.
+    const second = dispatch(app, tapById(app.render().scene, completeAction(entry.id, entry.sets[1]!.id)));
+    expect(second.semantics!.ownerId).toBe(first.semantics!.ownerId);
+    const freshSkip = action(second, "Skip");
+    expect(second.semantics!.nodes.some((node) => node.id === cachedSkip.id)).toBe(false);
+    expect(second.semantics!.nodes.some((node) => node.id === cachedPause.id)).toBe(false);
+    const secondPaused = dispatch(app, tapById(second, action(second, "Pause").id));
+    expect(secondPaused.semantics!.nodes.some((node) => node.id === cachedResume.id)).toBe(false);
+    expect(action(secondPaused, "Skip").id).toBe(freshSkip.id);
+    dispatch(app, tapById(secondPaused, freshSkip.id));
+    expect(app.exportState().states["focus"]).toMatchObject({ restPhase: "idle", restRemainingMs: 0 });
   });
 
   test("invalid drafts fail visibly without advancing or duplicating a completion", () => {
@@ -277,13 +312,14 @@ describe("review fixes — duplicate delivery and timer ownership", () => {
   test("pause/resume cycles never multiply live countdown chains, and disposal stays inert", () => {
     const clock = fakeClock();
     const app = createWorkoutRuntime(WORKOUT_VIEWPORT, clock.options);
-    dispatch(app, tapById(app.render().scene,
-      completeAction(FOCUS_WORKOUT.entries[0]!.id, FOCUS_WORKOUT.entries[0]!.sets[0]!.id)));
+    const entry = FOCUS_WORKOUT.entries[0]!;
+    const setId = entry.sets[0]!.id;
+    dispatch(app, tapById(app.render().scene, completeAction(entry.id, setId)));
     // Five pause/resume cycles each schedule through the owned generation
     // token: earlier callbacks become inert instead of stacking chains.
     for (let index = 0; index < 5; index++) {
-      dispatch(app, tapById(app.render().scene, "rest.pause"));
-      dispatch(app, tapById(app.render().scene, "rest.resume"));
+      dispatch(app, tapById(app.render().scene, `rest.pause.${setId}`));
+      dispatch(app, tapById(app.render().scene, `rest.resume.${setId}`));
     }
     const before = clock.pending();
     expect(before).toBeGreaterThan(0);

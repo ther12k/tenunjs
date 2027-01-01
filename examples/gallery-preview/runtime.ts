@@ -57,6 +57,7 @@ export interface GallerySnapshot {
 export interface GalleryRender {
   scene: DisplayListScene;
   tapRuns: Array<() => void>;
+  sceneGen: number;
 }
 
 /**
@@ -144,6 +145,19 @@ export class GalleryRuntime {
 
   stateSchema(): number {
     return this.app.stateSchema();
+  }
+
+  /** P1-01: delegate host scene-acceptance to the public runtime. */
+  acceptScene(sceneGen: number) {
+    return this.app.acceptScene(sceneGen);
+  }
+
+  rejectScene(sceneGen: number, diagnostic?: string) {
+    return this.app.rejectScene(sceneGen, diagnostic);
+  }
+
+  acceptedSceneGen() {
+    return this.app.acceptedSceneGen();
   }
 
   /** Delegate the async-settlement repaint signal to the public runtime. */

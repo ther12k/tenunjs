@@ -252,7 +252,9 @@ export const FocusScreen = defineScreen({
     const set = entry.sets[state.setIndex]!;
     const doneCount = state.completedSets.length;
     const totalCount = FOCUS_WORKOUT.entries.reduce((sum, item) => sum + item.sets.length, 0);
-    const restVisible = state.restPhase !== "idle";
+    // Each set completes once per workout, so the last completed set names
+    // this rest even if another set replaces it before the timer ends.
+    const restingSet = state.restPhase === "idle" ? undefined : state.completedSets.at(-1);
     const statusMessage = state.workoutComplete
       ? "Workout complete — every set is done"
       : state.restPhase === "idle" && state.restRemainingMs === 0
@@ -317,7 +319,7 @@ export const FocusScreen = defineScreen({
             </Column>
           </Card>
 
-          {restVisible ? (
+          {restingSet !== undefined ? (
             <Card padding="md" radius="md" background="surfaceRaised">
               <Column gap="sm" align="stretch">
                 <Text variant="title">Rest</Text>
@@ -325,14 +327,14 @@ export const FocusScreen = defineScreen({
                   <ProgressRing value={state.restRemainingMs} goal={REST_DURATION_MS} size={96}
                     caption={formatClock(state.restRemainingMs)} />
                   <Column gap="sm">
-                    <Text semanticsId="rest.ring">{formatClock(state.restRemainingMs)} remaining</Text>
+                    <Text semanticsId={`rest.ring.${restingSet}`}>{formatClock(state.restRemainingMs)} remaining</Text>
                     <Row gap="sm">
                       {state.restPhase === "running" ? (
-                        <Button variant="text" semanticsId="rest.pause" onPress={() => actions.restPause()}>Pause</Button>
+                        <Button variant="text" semanticsId={`rest.pause.${restingSet}`} onPress={() => actions.restPause()}>Pause</Button>
                       ) : (
-                        <Button variant="text" semanticsId="rest.resume" onPress={() => actions.restResume()}>Resume</Button>
+                        <Button variant="text" semanticsId={`rest.resume.${restingSet}`} onPress={() => actions.restResume()}>Resume</Button>
                       )}
-                      <Button variant="text" semanticsId="rest.skip" onPress={() => actions.restSkip()}>Skip</Button>
+                      <Button variant="text" semanticsId={`rest.skip.${restingSet}`} onPress={() => actions.restSkip()}>Skip</Button>
                     </Row>
                   </Column>
                 </Row>

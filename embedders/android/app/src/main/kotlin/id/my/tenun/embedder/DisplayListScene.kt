@@ -45,7 +45,8 @@ data class SceneTransition(
  * ordinary "tap"/"long-press" dispatch).
  */
 data class SceneSemantics(
-    val nodes: List<Node>
+    val nodes: List<Node>,
+    val ownerId: String? = null
 ) {
     data class Node(
         val id: String,
@@ -66,8 +67,14 @@ data class SceneSemantics(
         val longPressTapId: Int?,
         /** Non-null when the node lives in this scroll region's CONTENT space. */
         val scroll: String?,
-        val liveRegion: Boolean
-    )
+        val liveRegion: Boolean,
+        /** Whether the effective press binding was declared as a field focus action. */
+        val pressIsFocus: Boolean = false
+    ) {
+        internal fun canStartOwnerlessTextEdit(): Boolean =
+            role == "textfield" && !readOnly && !disabled && !focused &&
+                pressTapId != null && pressIsFocus && !id.startsWith("sem@")
+    }
 }
 
 data class DisplayListScene(
@@ -79,7 +86,12 @@ data class DisplayListScene(
     /** TN-169: optional host-evaluated route transition; null on ordinary commits. */
     val transition: SceneTransition? = null,
     /** TN-179: optional semantics projection; null on pre-TN-179 scenes. */
-    val semantics: SceneSemantics? = null
+    val semantics: SceneSemantics? = null,
+    /**
+     * P1-01: candidate generation stamped by the JS handoff; null on
+     * legacy scenes (unversioned dispatch, no acceptance ack).
+     */
+    val sceneGen: Long? = null
 ) {
     /** Absolute scene-space clipping, currently emitted for editor text only. */
     data class Clip(val x: Float, val y: Float, val w: Float, val h: Float)
@@ -197,6 +209,221 @@ data class DisplayListScene(
         return null
     }
 
+    internal fun canStartOwnerlessTextEdit(target: SceneSemantics.Node): Boolean =
+        semantics?.ownerId == null && target.canStartOwnerlessTextEdit() &&
+            editableInput(target)?.let { !it.focused } == true
+
+    private fun editableInput(target: SceneSemantics.Node): TextInputDescriptor? {
+        val fieldOps = if (target.scroll == null) ops else ops.filterIsInstance<Op.ScrollRegionOp>()
+            .singleOrNull { it.id == target.scroll }?.ops ?: return null
+        return fieldOps.filterIsInstance<Op.TextInputOp>()
+            .firstOrNull { it.input.id == target.id }?.input?.takeUnless { it.readOnly }
+    }
+
+    /**
+     * Ownerless ACTION_SET_TEXT may finish the declared focus tap it just
+     * dispatched, not look up a replacement target by ID alone. Require
+     * a focus-only response in the same layout and action table.
+     */
+    internal fun isOwnerlessFocusResponseTo(previous: DisplayListScene, target: SceneSemantics.Node): Boolean {
+        val before = previous.semantics ?: return false
+        val after = semantics ?: return false
+        if (transition != null || after.ownerId != null || !previous.canStartOwnerlessTextEdit(target) ||
+            before.nodes.none { it === target } || (sceneGen == null) != (previous.sceneGen == null) ||
+            designWidth != previous.designWidth || contentHeight != previous.contentHeight ||
+            background != previous.background || taps != previous.taps
+        ) return false
+
+        val oldInput = previous.editableInput(target) ?: return false
+        val newInput = focusedEditableInput()?.input ?: return false
+        val oldFocus = previous.focusedEditableInput()?.input
+        if (newInput.id != oldInput.id || newInput.revision != 0L ||
+            newInput.sessionId == oldFocus?.sessionId ||
+            newInput.copy(focused = false, sessionId = oldInput.sessionId, selection = oldInput.selection) != oldInput
+        ) return false
+        // The complete semantic tree (including neighboring labels) must
+        // stay put. So must paint-only context, such as a record heading
+        // and the viewport that translates and clips the field.
+        if (after.nodes != before.nodes.map {
+            when {
+                it === target -> it.copy(focused = true)
+                it.role == "textfield" && it.id == oldFocus?.id -> it.copy(focused = false)
+                else -> it
+            }
+        }) return false
+        val focusIds = setOfNotNull(target.id, oldFocus?.id)
+        return focusPaintContext(ops, focusIds) == focusPaintContext(previous.ops, focusIds)
+    }
+
+    /** Keep the ordered paint tree, including the full geometry of each viewport. */
+    private fun focusPaintContext(ops: List<Op>, focusIds: Set<String>): List<Op> {
+        val result = mutableListOf<Op>()
+        for (op in ops) {
+            result.add(when (op) {
+                is Op.ScrollRegionOp -> op.copy(ops = focusPaintContext(op.ops, focusIds))
+                is Op.TextInputOp -> if (op.input.id !in focusIds) op else {
+                    result.normalizeEditorChrome(op.input)
+                    Op.TextInputOp(op.input.copy(focused = false, sessionId = 0, revision = 0,
+                        selection = TextInputSelection(0, 0), composing = null))
+                }
+                else -> op
+            })
+        }
+        return result
+    }
+
+    /**
+     * Wire v1 has no per-op owner. Recognize only the contiguous
+     * fill → outline → label? → value? → caret? → descriptor run emitted
+     * by placeTextField, in the descriptor's own paint list. Matching the
+     * field's bounds alone does not make a decoration editor chrome.
+     * Selection/composition paint or unrecognized runs stay exact.
+     */
+    private fun MutableList<Op>.normalizeEditorChrome(field: TextInputDescriptor) {
+        if (field.composing != null || (field.focused && field.selection.base != field.selection.extent)) return
+        val inset = minOf(12.0, field.w / 2)
+        val verticalInset = minOf(2.0, field.h / 2)
+        val innerWidth = field.w - 2 * inset
+        val valueSize = minOf(17.0, field.h / 3)
+        val baseline = field.y + minOf(field.h, if (field.label.isNotEmpty()) field.h * 0.72 else field.h / 2 + valueSize * 0.36)
+        val textX = field.x + inset
+        val clip = Clip(textX.toFloat(), (field.y + verticalInset).toFloat(), innerWidth.toFloat(),
+            (field.h - 2 * verticalInset).toFloat())
+        val extent = field.selection.extent * valueSize * EDITOR_CHAR_WIDTH_FACTOR
+        val offset = if (field.focused) maxOf(0.0, extent - innerWidth + 1) else 0.0
+        var index = lastIndex
+        fun textAt(weight: Int, size: Double, y: Double, window: EditorTextWindow): Text? {
+            val text = (getOrNull(index) as? Op.TextOp)?.text ?: return null
+            val bounds = text.clip ?: return null
+            return text.takeIf {
+                it.text == window.text && it.x.near((textX + window.x).toFloat()) && it.weight == weight &&
+                    it.size.near(size.toFloat()) && it.y.near(y.toFloat()) && it.width == null && it.align == null &&
+                    field.matchesAnchor(it.fixed, it.anchor, it.anchorSize) &&
+                    bounds.x.near(clip.x) && bounds.y.near(clip.y) && bounds.w.near(clip.w) && bounds.h.near(clip.h)
+            }
+        }
+
+        val caret = if (field.focused) {
+            val line = getOrNull(index) as? Op.LineOp ?: return
+            index--
+            line
+        } else null
+        // Require the actual value/placeholder window before using its
+        // foreground. Old descriptors cannot vouch for any placeholder:
+        // leave unexpected paint exact rather than consuming its slot.
+        val shown = field.text.ifEmpty { field.placeholder.orEmpty() }
+        val valueWindow = editorTextWindow(shown, valueSize, innerWidth, if (field.text.isEmpty()) 0.0 else offset)
+        val value = if (valueWindow.text.isNotEmpty() && field.h > 0) {
+            (textAt(400, valueSize, baseline, valueWindow) ?: return).also { index-- }
+        } else null
+        val labelIndex = index
+        val label = if (field.label.isNotEmpty() && innerWidth > 0 && field.h > 0) {
+            val labelSize = minOf(12.0, valueSize)
+            textAt(500, labelSize, field.y + minOf(field.h, 17.0),
+                editorTextWindow(field.label, labelSize, innerWidth)) ?: return
+        } else null
+        if (label != null) index--
+        val outline = (getOrNull(index) as? Op.RectOp)?.rect ?: return
+        val fill = (getOrNull(index - 1) as? Op.RectOp)?.rect ?: return
+        val radius = minOf(8.0, field.w / 2, field.h / 2).toFloat()
+        if (!fill.isEditorBox(field, radius) || fill.stroked ||
+            !outline.isEditorBox(field, radius) || !outline.stroked
+        ) return
+        // The resting outline has an independent palette role: neither the
+        // fill nor the foreground can vouch for it. Without stable declared
+        // roles, leave the whole run exact rather than dropping a border cue.
+        val outlineColors = field.outlineColors ?: return
+        val outlineColor = if (field.focused) outlineColors.focused else outlineColors.resting
+        val focusWidth = if (field.focused) 2f else 1f
+        if (outline.strokeWidth != focusWidth || outline.color != outlineColor) return
+        if (label != null) {
+            // A matching op can still draw no ink. In that case keep the
+            // run exact instead of treating the resting label as chrome.
+            val labelColor = if (field.focused) outlineColor else
+                value?.takeIf { it.canWitnessEditorForeground(fill.color) }?.color
+            if (label.color != labelColor) return
+        }
+        if (caret != null) {
+            val x = (textX + (extent - offset).coerceIn(0.0, innerWidth)).toFloat()
+            if (!field.matchesAnchor(caret.fixed, caret.anchor, caret.anchorSize) ||
+                caret.strokeWidth != 1f || caret.color != outline.color ||
+                !caret.x1.near(x) || caret.x1 != caret.x2 ||
+                !caret.y1.near(maxOf(field.y, baseline - valueSize).toFloat()) ||
+                !caret.y2.near(minOf(field.y + field.h, baseline + 2).toFloat())
+            ) return
+            removeAt(lastIndex)
+        }
+        // The fill and value paint are not focus-dependent; keep them exact.
+        this[index] = Op.RectOp(outline.copy(color = "", strokeWidth = 0f))
+        if (label != null) this[labelIndex] = Op.TextOp(label.copy(color = ""))
+    }
+
+    private fun Text.canWitnessEditorForeground(fillColor: String): Boolean {
+        val bounds = clip ?: return false
+        if (!size.isFinite() || size <= 0f || bounds.x + bounds.w <= bounds.x || bounds.y + bounds.h <= bounds.y) {
+            return false
+        }
+        val foreground = color.editorArgb() ?: return false
+        val fill = fillColor.editorArgb() ?: return false
+        val backdrop = background.editorArgb() ?: return false
+        if (foreground ushr 24 == 0) return false
+        // Compare RGB, not spelling or alpha: blending the same RGB over
+        // itself need not produce ink. This test errs on reacquisition.
+        val rgb = foreground and RGB_MASK
+        if (rgb == (fill and RGB_MASK) || rgb == (backdrop and RGB_MASK)) return false
+        return text.codePoints().anyMatch { cp ->
+            !Character.isWhitespace(cp) && !Character.isSpaceChar(cp) && !Character.isISOControl(cp) &&
+                Character.getType(cp) != Character.FORMAT.toInt() &&
+                // Default-ignorable marks/fillers not covered by FORMAT,
+                // plus the blank braille cell. Test the window, not the descriptor.
+                cp != 0x034f && cp !in 0x115f..0x1160 && cp !in 0x17b4..0x17b5 &&
+                cp !in 0x180b..0x180f && cp != 0x2800 && cp != 0x3164 && cp != 0xffa0 &&
+                cp !in 0xfe00..0xfe0f && cp !in 0xe0000..0xe0fff
+        }
+    }
+
+    // Use the renderer's palette format (#RRGGBB or Android #AARRGGBB)
+    // for witness proof. Other color spellings keep paint exact.
+    private fun String.editorArgb(): Int? {
+        if (!EDITOR_HEX_COLOR.matches(this)) return null
+        val argb = substring(1).toLong(16).toInt()
+        return if (length == 7) argb or (0xff shl 24) else argb
+    }
+
+    private data class EditorTextWindow(val text: String, val x: Double)
+
+    /** Same arithmetic and iteration order as fieldTextWindow in display-list.ts. */
+    private fun editorTextWindow(text: String, size: Double, width: Double, offset: Double = 0.0): EditorTextWindow {
+        var cursor = 0.0
+        var x = 0.0
+        val visible = StringBuilder()
+        var i = 0
+        while (i < text.length) {
+            // JS iterates code points, but measures UTF-16 units.
+            val units = Character.charCount(text.codePointAt(i))
+            val advance = units * size * EDITOR_CHAR_WIDTH_FACTOR
+            if (cursor >= offset && cursor + advance <= offset + width) {
+                if (visible.isEmpty()) x = cursor - offset
+                visible.append(text, i, i + units)
+            }
+            cursor += advance
+            if (cursor > offset + width) break
+            i += units
+        }
+        return EditorTextWindow(visible.toString(), x)
+    }
+
+    private fun Rect.isEditorBox(field: TextInputDescriptor, radius: Float): Boolean =
+        x == field.x.toFloat() && y == field.y.toFloat() && w == field.w.toFloat() && h == field.h.toFloat() &&
+            this.radius.near(radius) &&
+            shadow == 0f && colorTo == null && field.matchesAnchor(fixed, anchor, anchorSize)
+
+    private fun TextInputDescriptor.matchesAnchor(fixed: Boolean, anchor: String?, anchorSize: Float?): Boolean =
+        this.fixed == fixed && this.anchor == anchor && this.anchorSize == anchorSize
+
+    // Paint and descriptor coordinates were rounded separately from JS doubles.
+    private fun Float.near(other: Float): Boolean = kotlin.math.abs(this - other) < 0.001f
+
     /** Hit region; [payloadJson] is sent back verbatim on dispatch. */
     data class Tap(
         val x: Float,
@@ -225,6 +452,9 @@ data class DisplayListScene(
     companion object {
         /** Scene `version` this host understands; higher versions are contract violations. */
         const val SUPPORTED_SCENE_VERSION = 1
+        private const val EDITOR_CHAR_WIDTH_FACTOR = 0.56 // packages/widgets/src/display-list.ts
+        private const val RGB_MASK = 0x00ff_ffff
+        private val EDITOR_HEX_COLOR = Regex("#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?")
 
         private fun textClip(op: JSONObject): Clip? {
             if (!op.has("clip")) return null
@@ -256,6 +486,11 @@ data class DisplayListScene(
                     "scene semantics version $version exceeds host support (1); update the host APK"
                 )
             }
+            val ownerId = if (json.has("ownerId")) {
+                val value = json.opt("ownerId")
+                if (value !is String || value.isEmpty()) throw SceneContractException("invalid semantics ownerId")
+                value
+            } else null
             val nodesJson = json.optJSONArray("nodes")
                 ?: throw SceneContractException("scene semantics is missing nodes")
             val nodes = ArrayList<SceneSemantics.Node>(nodesJson.length())
@@ -270,6 +505,7 @@ data class DisplayListScene(
                 val role = node.optString("role", "")
                 if (role.isEmpty()) throw SceneContractException("semantic node \"$id\" is missing role")
                 var pressTapId: Int? = null
+                var pressIsFocus = false
                 var longPressTapId: Int? = null
                 val actionsJson = node.optJSONArray("actions")
                 if (actionsJson != null) {
@@ -279,8 +515,11 @@ data class DisplayListScene(
                         if (tapId < 0) {
                             throw SceneContractException("semantic node \"$id\" action is missing tapId")
                         }
-                        when (action.optString("name")) {
-                            "press", "focus" -> pressTapId = tapId
+                        when (val name = action.optString("name")) {
+                            "press", "focus" -> {
+                                pressTapId = tapId
+                                pressIsFocus = name == "focus"
+                            }
                             "long-press" -> longPressTapId = tapId
                             else -> throw SceneContractException(
                                 "semantic node \"$id\" has unknown action \"${action.optString("name")}\""
@@ -312,11 +551,12 @@ data class DisplayListScene(
                         pressTapId = pressTapId,
                         longPressTapId = longPressTapId,
                         scroll = if (node.has("scroll")) node.getString("scroll") else null,
-                        liveRegion = node.optBoolean("liveRegion", false)
+                        liveRegion = node.optBoolean("liveRegion", false),
+                        pressIsFocus = pressIsFocus
                     )
                 )
             }
-            return SceneSemantics(nodes)
+            return SceneSemantics(nodes, ownerId)
         }
 
         fun parse(sceneJson: String): DisplayListScene? {
@@ -329,7 +569,10 @@ data class DisplayListScene(
             return try {
                 val root = JSONObject(sceneJson)
                 isDisplayList = root.optString("tenun") == "display-list"
-                if (!isDisplayList) return null
+                if (!isDisplayList) {
+                    if (root.has("sceneGen")) throw SceneContractException("generation-stamped scene is not a display list")
+                    return null
+                }
                 if (!root.has("ops")) {
                     throw SceneContractException("display-list scene is missing ops")
                 }
@@ -371,8 +614,11 @@ data class DisplayListScene(
                     background = root.optString("background", "#101014"),
                     ops = ops,
                     taps = taps,
-                    transition = parseTransition(root.optJSONObject("transition")),
-                    semantics = parseSemantics(root.optJSONObject("semantics"))
+                    transition = if (root.isNull("transition")) null else parseTransition(
+                        root.optJSONObject("transition") ?: throw SceneContractException("scene.transition must be an object")
+                    ),
+                    semantics = parseSemantics(root.optJSONObject("semantics")),
+                    sceneGen = parseSceneGen(root)
                 )
             } catch (e: SceneContractException) {
                 // Contract violations must surface to the host, not fall
@@ -391,13 +637,34 @@ data class DisplayListScene(
         }
 
         /**
-         * TN-169: the optional host-evaluated route transition block.
-         * Absent → null (pre-existing scenes unchanged); present-but-
-         * malformed → contract violation, the same fail-visible rule as
-         * every other declared field.
+         * P1-01: the optional candidate generation. Absent → null (legacy
+         * scene); present-but-malformed → contract violation, so a scene
+         * can never claim an identity the host cannot acknowledge.
          */
-        private fun parseTransition(block: JSONObject?): SceneTransition? {
-            if (block == null) return null
+        private fun parseSceneGen(root: JSONObject): Long? {
+            if (!root.has("sceneGen")) return null
+            val value = root.opt("sceneGen") as? Number
+                ?: throw SceneContractException("scene.sceneGen must be a positive safe integer")
+            val gen = value.toLong()
+            if (gen !in 1L..9_007_199_254_740_991L || value.toDouble() != gen.toDouble()) {
+                throw SceneContractException("scene.sceneGen must be a positive safe integer")
+            }
+            return gen
+        }
+
+        /** Candidate generation declared by raw scene JSON, if parseable. */
+        fun declaredSceneGen(sceneJson: String): Long? = try {
+            parseSceneGen(JSONObject(sceneJson))
+        } catch (e: Exception) {
+            null
+        }
+
+        /**
+         * TN-169: the optional host-evaluated route transition block.
+         * Absent or null → no transition; a malformed declaration is a
+         * contract violation, not an ungated scene replacement.
+         */
+        private fun parseTransition(block: JSONObject): SceneTransition {
             val kind = block.optString("kind")
             val direction = block.optString("direction")
             val durationMs = block.optDouble("durationMs", Double.NaN)

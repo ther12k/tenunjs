@@ -16,9 +16,8 @@ import android.view.accessibility.AccessibilityNodeProvider
  * and announcement decisions are JVM-unit-testable. The provider below
  * is the thin framework glue that maps state onto AccessibilityNodeInfo.
  *
- * Host-side generations (ADR-0025): every applied scene commit advances
- * the bridge — stable semantic ids keep their virtual ids across
- * commits, and the host pairs them with its own commit counter.
+ * Android sends a virtual id, not the commit that exposed it. Action
+ * handles survive commits only for explicit IDs in the same owner scope.
  */
 class SemanticsBridgeState {
 
@@ -35,8 +34,8 @@ class SemanticsBridgeState {
     )
 
     private val virtualIds = HashMap<String, Int>()
-    private val retiredIds = HashSet<Int>()
-    private var nextVirtualId = FIRST_VIRTUAL_ID
+    private var nextVirtualId = FIRST_VIRTUAL_ID.toLong()
+    private var committed: SceneSemantics? = null
     private var focusedVirtualId: Int? = null
     private var current: Map<String, SceneSemantics.Node> = emptyMap()
     private var currentOrdered: List<SceneSemantics.Node> = emptyList()
@@ -65,14 +64,23 @@ class SemanticsBridgeState {
 
     /**
      * Advances the bridge to a newly applied commit. Virtual ids are
-     * allocated in emission order; a semantic id KEEPS its id across
-     * commits (focus stability) and retired ids are never reused (a
-     * recycled id would read as "same element" to a screen reader).
+     * allocated in emission order and retired ids are never reused. Android
+     * actions carry only a virtual id, not the scene that exposed it. A
+     * detectably rebound control must get a new id; a text field's ordinary
+     * value/focus updates must not invalidate its action handle. A route
+     * change resets the whole tree, including legacy animated navigation
+     * when the producer cannot supply an owner ID.
      */
-    fun onSceneCommitted(semantics: SceneSemantics?): CommitDiff {
-        val previous = current
+    fun onSceneCommitted(semantics: SceneSemantics?, legacyNavigation: Boolean = false): CommitDiff {
+        // SceneHolder preserves the projection object on exact acknowledged
+        // replay; equal contents of newly applied scenes are not a replay.
+        if (semantics === committed) return CommitDiff(emptyList(), emptyList(), false, false)
+        val ownerId = semantics?.ownerId
+        val ownerChanged = ownerId != committed?.ownerId || (ownerId == null && legacyNavigation)
+        val previous = if (ownerChanged) emptyMap() else current
         val previousOrder = currentOrdered
         val previousFocus = focusedVirtualId
+        committed = semantics
         if (semantics == null) {
             current = emptyMap()
             currentOrdered = emptyList()
@@ -82,29 +90,31 @@ class SemanticsBridgeState {
             return CommitDiff(emptyList(), emptyList(), cleared, previousOrder.isNotEmpty())
         }
         val ordered = semantics.nodes
-        val structureChanged = previousOrder.size != ordered.size ||
-            ordered.indices.any { ordered[it].id != previousOrder[it].id }
+        val reboundIds = ordered.filter { node ->
+            previous[node.id]?.let { wasRebound(it, node, ownerId != null) } == true
+        }.mapTo(HashSet()) { it.id }
         val byId = ordered.associateBy { it.id }
+        if (ownerChanged) virtualIds.clear()
+        for (id in reboundIds) virtualIds.remove(id)
         for (node in ordered) {
-            if (node.id !in virtualIds) {
-                var candidate = nextVirtualId
-                while (candidate in retiredIds) candidate++
-                nextVirtualId = candidate + 1
-                virtualIds[node.id] = candidate
+            // Fail closed rather than wrapping into Android's reserved IDs
+            // or recycling a stale handle if the view ever exhausts IDs.
+            if (node.id !in virtualIds && nextVirtualId <= Int.MAX_VALUE) {
+                virtualIds[node.id] = (nextVirtualId++).toInt()
             }
         }
-        val removedIds = previous.keys - byId.keys
-        for (id in removedIds) {
-            virtualIds.remove(id)?.let { retiredIds.add(it) }
-        }
+        for (id in previous.keys - byId.keys) virtualIds.remove(id)
         current = byId
-        currentOrdered = ordered
+        currentOrdered = ordered.filter { it.id in virtualIds }
+        val structureChanged = (ownerChanged && previousOrder.isNotEmpty()) || reboundIds.isNotEmpty() ||
+            previousOrder.size != currentOrdered.size ||
+            currentOrdered.indices.any { currentOrdered[it].id != previousOrder[it].id }
 
         val changed = ArrayList<Int>()
         val announcements = ArrayList<String>()
-        for (node in ordered) {
+        for (node in currentOrdered) {
             val before = previous[node.id] ?: continue // new nodes: no announcement churn
-            if (before.label != node.label || before.value != node.value ||
+            if (before.label != node.label || before.value != node.value || before.hint != node.hint ||
                 before.focused != node.focused || before.disabled != node.disabled ||
                 before.readOnly != node.readOnly
             ) {
@@ -125,6 +135,21 @@ class SemanticsBridgeState {
         return CommitDiff(changed, announcements, focusCleared, structureChanged)
     }
 
+    private fun wasRebound(before: SceneSemantics.Node, after: SceneSemantics.Node, hasOwner: Boolean): Boolean {
+        val actionable = before.role == "textfield" || after.role == "textfield" ||
+            before.pressTapId != null || before.longPressTapId != null ||
+            after.pressTapId != null || after.longPressTapId != null
+        // A bounds-derived ID names a slot, not its occupant. A matching
+        // label, tap index, or list position proves nothing about identity.
+        // For explicit IDs compare action availability, not tap indices,
+        // which can move as unrelated controls enter or leave the scene.
+        return actionable && (!hasOwner || after.id.startsWith("sem@") || before.role != after.role ||
+            before.label != after.label || before.hint != after.hint ||
+            (before.pressTapId == null) != (after.pressTapId == null) ||
+            (before.longPressTapId == null) != (after.longPressTapId == null) ||
+            before.disabled != after.disabled || before.readOnly != after.readOnly)
+    }
+
     companion object {
         /** Virtual ids start above the host view's own root id space. */
         const val FIRST_VIRTUAL_ID = 1
@@ -138,7 +163,7 @@ interface AccessibilityHost {
     val hostView: View
 
     /** Dispatches a semantic action through the ORDINARY tap path. */
-    fun dispatchSemanticAction(action: String, tapId: Int): Boolean
+    fun dispatchSemanticAction(node: SceneSemantics.Node, action: String): Boolean
 
     /**
      * TN-186: replaces an editable field's text through the revisioned
@@ -148,8 +173,16 @@ interface AccessibilityHost {
      * replacement (selection collapses to the end, no composition).
      * Returns false when the field is read-only, not editable, or the
      * runtime rejects the edit — never a silent partial change.
+     *
+     * An ownerless explicit field with a declared focus action may carry
+     * just this request through the focus commit, bound to the matching
+     * editor session the accepted response adopted. No retired handle is
+     * revived. Without that proof, report failure without writing text;
+     * the service can reacquire a now-focused field and try again.
      */
     fun setSemanticText(node: SceneSemantics.Node, text: String): Boolean
+
+    fun canSetSemanticText(node: SceneSemantics.Node): Boolean
 
     /** View-local pixel bounds of the node (scroll offsets applied). */
     fun semanticBounds(node: SceneSemantics.Node): Rect
@@ -207,10 +240,9 @@ class TenunAccessibilityProvider(
         info.isClickable = node.pressTapId != null
         info.isLongClickable = node.longPressTapId != null
         info.isEditable = node.role == "textfield" && !node.readOnly
-        if (info.isEditable) {
-            // TN-186: services (TalkBack voice entry, Voice Access, braille
-            // displays) replace editable text through this action; the host
-            // routes it through the revisioned TEXT_EDIT contract.
+        if (info.isEditable && host.canSetSemanticText(node)) {
+            // TN-186: the host exposes only supported focus-to-edit paths;
+            // otherwise the service can focus first and reacquire the node.
             info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_TEXT)
         }
         if (node.liveRegion) info.liveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
@@ -236,12 +268,10 @@ class TenunAccessibilityProvider(
         if (virtualViewId == HOST_VIEW_ID) return host.hostView.performAccessibilityAction(action, arguments)
         val node = state.nodeByVirtualId(virtualViewId) ?: return false
         return when (action) {
-            AccessibilityNodeInfo.ACTION_CLICK ->
-                node.pressTapId?.let { host.dispatchSemanticAction("tap", it) } ?: false
+            AccessibilityNodeInfo.ACTION_CLICK, AccessibilityNodeInfo.ACTION_FOCUS ->
+                host.dispatchSemanticAction(node, "tap")
             AccessibilityNodeInfo.ACTION_LONG_CLICK ->
-                node.longPressTapId?.let { host.dispatchSemanticAction("long-press", it) } ?: false
-            AccessibilityNodeInfo.ACTION_FOCUS ->
-                node.pressTapId?.let { host.dispatchSemanticAction("tap", it) } ?: false
+                host.dispatchSemanticAction(node, "long-press")
             AccessibilityNodeInfo.ACTION_SET_TEXT -> {
                 val text = arguments
                     ?.getCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE)

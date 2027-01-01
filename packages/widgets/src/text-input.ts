@@ -47,12 +47,18 @@ export interface TextInputOp extends FixedPosition, TextEditingValue {
   readonly returnAction: TextInputAction;
   readonly readOnly: boolean;
   readonly label: string;
+  /** Wire metadata for verifying empty-field paint; absent on older bundles. */
+  readonly placeholder?: string;
+  /** Resolved paint roles, unchanged when only focus changes. */
+  readonly outlineColors?: { readonly resting: string; readonly focused: string };
 }
 
 export interface TextInputIdentity {
   readonly id: string;
   readonly sessionId: number;
   readonly baseRevision: number;
+  /** Host's accepted scene generation; absent on legacy/unversioned paths. */
+  readonly sceneGen?: number;
 }
 
 export interface TextEditEvent extends TextInputIdentity, TextEditingValue {}
@@ -185,10 +191,11 @@ function editingValue(value: Record<string, unknown>, code: TextInputErrorCode):
 
 export function validateTextInputIdentity(value: unknown): Readonly<TextInputIdentity> {
   if (!record(value)) fail("INVALID_TEXT_EDIT", "text input event must be an object");
-  const { id, sessionId, baseRevision } = value;
+  const { id, sessionId, baseRevision, sceneGen } = value;
   return Object.freeze({ id: identifier(id, "INVALID_TEXT_EDIT"),
     sessionId: integer(sessionId, 1, "INVALID_TEXT_EDIT", "sessionId"),
-    baseRevision: integer(baseRevision, 0, "INVALID_TEXT_EDIT", "baseRevision") });
+    baseRevision: integer(baseRevision, 0, "INVALID_TEXT_EDIT", "baseRevision"),
+    ...(sceneGen === undefined ? {} : { sceneGen: integer(sceneGen, 1, "INVALID_TEXT_EDIT", "sceneGen") }) });
 }
 
 export function validateTextEditEvent(value: unknown): Readonly<TextEditEvent> {
@@ -204,15 +211,25 @@ export function validateTextInputOp(value: unknown): Readonly<TextInputOp> {
   if (!record(value)) fail(code, "text-input descriptor must be an object");
   const copy = { ...value };
   const { op, id, x, y, w, h, focused, sessionId, revision, keyboardType, returnAction, readOnly, label,
-    fixed, anchor, anchorSize } = copy;
+    placeholder, outlineColors, fixed, anchor, anchorSize } = copy;
   if (op !== "text-input" || typeof focused !== "boolean" || typeof readOnly !== "boolean" ||
-      typeof label !== "string" || (keyboardType !== "text" && keyboardType !== "number" && keyboardType !== "decimal") ||
+      typeof label !== "string" || (placeholder !== undefined && typeof placeholder !== "string") ||
+      (keyboardType !== "text" && keyboardType !== "number" && keyboardType !== "decimal") ||
       (returnAction !== "done" && returnAction !== "next")) {
     fail(code, "invalid text-input descriptor flags, label, or keyboard intent");
   }
   for (const [name, dimension] of Object.entries({ x, y, w, h })) {
     if (typeof dimension !== "number" || !Number.isFinite(dimension) ||
         ((name === "w" || name === "h") && dimension < 0)) fail(code, `${name} must be valid finite geometry`);
+  }
+  let outline: TextInputOp["outlineColors"];
+  if (outlineColors !== undefined) {
+    if (!record(outlineColors)) fail(code, "outlineColors must be an object");
+    const { resting, focused } = outlineColors;
+    if (typeof resting !== "string" || typeof focused !== "string") {
+      fail(code, "outlineColors must contain resting and focused color strings");
+    }
+    outline = Object.freeze({ resting, focused });
   }
   const sid = integer(sessionId, 0, code, "sessionId");
   const rev = integer(revision, 0, code, "revision");
@@ -230,6 +247,8 @@ export function validateTextInputOp(value: unknown): Readonly<TextInputOp> {
   }
   return Object.freeze({ op, id: identifier(id, code), x: x as number, y: y as number, w: w as number, h: h as number,
     ...state, focused, sessionId: sid, revision: rev, keyboardType, returnAction, readOnly, label,
+    ...(placeholder === undefined ? {} : { placeholder }),
+    ...(outline === undefined ? {} : { outlineColors: outline }),
     ...(fixed === undefined ? {} : { fixed }),
     ...(anchor === undefined ? {} : { anchor }),
     ...(anchorSize === undefined ? {} : { anchorSize }) });
@@ -273,6 +292,7 @@ export function textInputDescriptor(
   props: Readonly<ResolvedTextFieldProps>,
   frame: { x: number; y: number; w: number; h: number },
   active?: TextInputSessionState,
+  outlineColors?: TextInputOp["outlineColors"],
 ): Readonly<TextInputOp> {
   const focused = !props.readOnly && active?.id === props.id;
   const echoed = focused && active.text === props.value;
@@ -281,5 +301,6 @@ export function textInputDescriptor(
     composing: echoed ? active.composing : null,
     focused, sessionId: focused ? active.sessionId : 0,
     revision: focused ? (echoed ? active.revision : nextTextRevision(active.revision)) : 0,
-    keyboardType: props.keyboardType, returnAction: props.inputAction, readOnly: props.readOnly, label: props.label });
+    keyboardType: props.keyboardType, returnAction: props.inputAction, readOnly: props.readOnly, label: props.label,
+    ...(props.placeholder ? { placeholder: props.placeholder } : {}), outlineColors });
 }

@@ -88,8 +88,36 @@ export interface ApplicationSnapshot {
   readonly stateSchema: number;
 }
 
+/**
+ * P1-01 internal scene-acceptance result. The host reports one per
+ * committed candidate generation; this is an internal ownership signal,
+ * NOT a public receipt/CLI contract (that is a later slice).
+ */
+export interface SceneAcceptanceResult {
+  readonly sceneGen: number;
+  readonly status: "accepted" | "rejected";
+  /** Host diagnostic for a rejection (e.g. contract violation text). */
+  readonly diagnostic?: string;
+  /** False for duplicate/stale/unknown acknowledgments (ignored). */
+  readonly applied: boolean;
+}
+
+interface SceneBindings {
+  route: string;
+  tapRuns: Array<() => void>;
+  textFields: Map<string, TextFieldBinding>;
+  textInput: TextInputSessionState | undefined;
+  textInputEpoch: number;
+}
+
 export interface ApplicationRender {
   readonly scene: DisplayListScene;
+  /**
+   * P1-01: candidate generation for this render. Rendering proposes;
+   * only host acceptance (acceptScene) publishes its input bindings as
+   * authoritative for generation-tagged dispatch.
+   */
+  readonly sceneGen: number;
   /** TN-173: present when any widget color prop carried a ColorRef — the
    *  same geometry and taps with slot identity intact (the committed
    *  `scene` is fully baked; hosts never see refs). */
@@ -284,9 +312,26 @@ export class ApplicationRuntime {
   /** TN-142: latest payload per state channel (latest-wins; see pushState). */
   private readonly stateChannels = new Map<string, unknown>();
   private current: string;
+  // Fresh per activation. A route restored later must not recover its old
+  // platform action handles, even when its semantic nodes look identical.
+  private routeEpoch = 1;
   private lastTapRuns: Array<() => void> = [];
+  /**
+   * P1-01 generation ownership. `acceptedBindings` is PINNED: rejected
+   * candidates never evict it, however many arrive. Pending candidates
+   * are bounded separately; an evicted/unknown generation fails closed.
+   * Legacy dispatch (no sceneGen in payload) keeps using lastTapRuns —
+   * the explicit old-host compatibility path, with no generation claim.
+   */
+  private nextSceneGen = 1;
+  private acceptedBindings: (SceneBindings & { sceneGen: number }) | undefined;
+  private readonly pendingBindings = new Map<number, SceneBindings>();
+  private sceneAcceptanceActive = false;
   private textFields = new Map<string, TextFieldBinding>();
   private activeTextInput: TextInputSessionState | undefined;
+  // A late acceptance must not undo an edit, focus transfer or blur that
+  // ran after the candidate was rendered.
+  private textInputEpoch = 0;
   private nextTextSessionId = 1;
   private readonly staleListeners = new Set<() => void>();
   /** TN-169: stamped onto the next rendered scene, then cleared. */
@@ -361,6 +406,7 @@ export class ApplicationRuntime {
     // Coordinates from the previous layout cannot target the new surface.
     // A subscribed handoff rebuilds this table synchronously on invalidation.
     this.lastTapRuns = [];
+    this.clearSceneBindings();
     this.notifyStale();
   }
 
@@ -379,6 +425,7 @@ export class ApplicationRuntime {
     if (this.imeInset === inset) return;
     this.imeInset = inset;
     this.lastTapRuns = [];
+    this.clearSceneBindings();
     this.notifyStale();
   }
 
@@ -531,6 +578,7 @@ export class ApplicationRuntime {
       // without limit; the oldest origins drop past the cap.
       this.backStack.push(this.current);
       if (this.backStack.length > BACK_STACK_CAP) this.backStack.shift();
+      this.routeEpoch = this.nextSceneGen;
     }
     this.current = name;
     this.activateRoute(name);
@@ -549,6 +597,7 @@ export class ApplicationRuntime {
     // scene's committed table must not dispatch against it. render()
     // repopulates the table for the new scene.
     this.lastTapRuns = [];
+    this.clearSceneBindings();
     this.textFields.clear();
     if (this.stateChannels.size > 0) {
       const session = this.sessions.get(name)!;
@@ -585,7 +634,10 @@ export class ApplicationRuntime {
     const origin = this.backStack.pop();
     if (origin === undefined) return false;
     this.pendingTransition = null;
-    if (this.current !== origin) this.endTextInput();
+    if (this.current !== origin) {
+      this.endTextInput();
+      this.routeEpoch = this.nextSceneGen;
+    }
     this.current = origin;
     this.activateRoute(origin);
     this.notifyStale();
@@ -602,6 +654,45 @@ export class ApplicationRuntime {
    */
   render(): ApplicationRender {
     this.assertLive();
+    let fields: Map<string, TextFieldBinding>;
+    const { scene, semanticScene, tapRuns, textFields } = this.lowerCurrentScreen((id) => this.focusTextInput(fields.get(id)));
+    fields = new Map(textFields.map((binding) => [binding.props.id, binding]));
+    const focused = textFields.find((binding) => binding.descriptor.focused)?.descriptor;
+    const textInput = focused ? {
+      id: focused.id, sessionId: focused.sessionId, revision: focused.revision,
+      text: focused.text, selection: focused.selection, composing: focused.composing,
+    } : undefined;
+    this.textFields = fields;
+    // Old hosts have no ack; retain eager reconciliation for that path only.
+    if (!this.sceneAcceptanceActive) this.activeTextInput = textInput;
+    this.lastTapRuns = tapRuns;
+    // P1-01: this render PROPOSES a candidate generation; it does not
+    // publish. Pending retention is bounded; accepted bindings are pinned.
+    const sceneGen = this.nextSceneGen;
+    if (!Number.isSafeInteger(sceneGen)) {
+      throw new ApplicationRuntimeError("INVALID_VIEW", "scene generations are exhausted");
+    }
+    this.nextSceneGen++;
+    // semanticScene shares the same projection when color refs are present.
+    if (scene.semantics) scene.semantics.ownerId = `${this.current}#${this.routeEpoch}`;
+    this.pendingBindings.set(sceneGen, { route: this.current, tapRuns, textFields: fields, textInput,
+      textInputEpoch: this.textInputEpoch });
+    while (this.pendingBindings.size > 8) {
+      const oldest = this.pendingBindings.keys().next().value as number;
+      this.pendingBindings.delete(oldest);
+    }
+    // TN-169 burst semantics: every commit of the navigation burst carries
+    // the stamp; the next dispatch entry clears it (see dispatch).
+    if (this.pendingTransition !== null) {
+      scene.transition = this.pendingTransition;
+    }
+    return semanticScene !== undefined
+      ? { scene, semanticScene, tapRuns, sceneGen }
+      : { scene, tapRuns, sceneGen };
+  }
+
+  /** Lower without changing scene ownership or reconciling the active session. */
+  private lowerCurrentScreen(focus: (id: string) => void) {
     const session = this.sessions.get(this.current) ?? this.mount(this.current);
     this.sessions.set(this.current, session);
     const rootCtx = this.getWidgetContext();
@@ -623,30 +714,82 @@ export class ApplicationRuntime {
     const effective = this.imeInset > 0 && typeof base === "object"
       ? { width: base.width, height: Math.max(1, base.height - this.imeInset) }
       : base;
-    const { scene, semanticScene, tapRuns, textFields } = layoutScreen(this.theme, tree, effective, {
+    return layoutScreen(this.theme, tree, effective, {
       active: this.activeTextInput,
-      focus: (id) => this.focusTextInput(id),
+      focus,
     }, {
       palette: this.slotPalette,
       locale: this.locale,
       textScale: this.textScale,
       platform: this.platform,
     });
-    // Adopt the whole rendered field table only after layout succeeded. A
-    // removed/read-only field ends its activation; ordinary rerenders keep it.
-    this.textFields = new Map(textFields.map((binding) => [binding.props.id, binding]));
-    const focused = textFields.find((binding) => binding.descriptor.focused)?.descriptor;
-    this.activeTextInput = focused ? {
-      id: focused.id, sessionId: focused.sessionId, revision: focused.revision,
-      text: focused.text, selection: focused.selection, composing: focused.composing,
-    } : undefined;
-    this.lastTapRuns = tapRuns;
-    // TN-169 burst semantics: every commit of the navigation burst carries
-    // the stamp; the next dispatch entry clears it (see dispatch).
-    if (this.pendingTransition !== null) {
-      scene.transition = this.pendingTransition;
+  }
+
+  /**
+   * P1-01: host accepted candidate `sceneGen` — publish its bindings as
+   * authoritative and retire every older pending candidate. Duplicate,
+   * stale (<= accepted), or unknown acknowledgments are ignored
+   * (`applied: false`) and can never revive retired bindings.
+   */
+  acceptScene(sceneGen: number): SceneAcceptanceResult {
+    this.assertLive();
+    const candidate = this.pendingBindings.get(sceneGen);
+    if (candidate === undefined || (this.acceptedBindings !== undefined && sceneGen <= this.acceptedBindings.sceneGen)) {
+      return { sceneGen, status: "accepted", applied: false };
     }
-    return semanticScene !== undefined ? { scene, semanticScene, tapRuns } : { scene, tapRuns };
+    if (candidate.textInputEpoch !== this.textInputEpoch) {
+      this.pendingBindings.delete(sceneGen);
+      return { sceneGen, status: "accepted", applied: false };
+    }
+    this.sceneAcceptanceActive = true;
+    this.acceptedBindings = { ...candidate, sceneGen };
+    // Once the host has accepted removal/readOnly, no pending proposal
+    // rendered before that cancellation can resurrect its session.
+    if (this.activeTextInput && !candidate.textInput) this.endTextInput();
+    else if (candidate.textInput !== this.activeTextInput) {
+      // Acceptance advances the authoritative session (e.g. a controller
+      // overwrite at revision+1). Bump the epoch so candidates rendered
+      // before this acceptance — which captured the old epoch and may
+      // carry the same revision for different text — cannot later be
+      // accepted and alias/regress the session. They fail closed and
+      // the host re-renders against the new epoch.
+      this.textInputEpoch++;
+      this.activeTextInput = candidate.textInput;
+    }
+    for (const gen of [...this.pendingBindings.keys()]) {
+      if (gen <= sceneGen) this.pendingBindings.delete(gen);
+    }
+    return { sceneGen, status: "accepted", applied: true };
+  }
+
+  /**
+   * P1-01: host rejected candidate `sceneGen` — discard its bindings.
+   * The pinned accepted generation (the scene still on screen) remains
+   * authoritative, however many candidates are rejected in a row.
+   */
+  rejectScene(sceneGen: number, diagnostic?: string): SceneAcceptanceResult {
+    this.assertLive();
+    const applied = this.pendingBindings.delete(sceneGen);
+    if (applied) this.sceneAcceptanceActive = true;
+    return diagnostic === undefined
+      ? { sceneGen, status: "rejected", applied }
+      : { sceneGen, status: "rejected", diagnostic, applied };
+  }
+
+  /** The generation whose bindings generation-tagged dispatch may run. */
+  acceptedSceneGen(): number | undefined {
+    return this.acceptedBindings?.sceneGen;
+  }
+
+  /**
+   * Drop every generation binding (route activation, restore, viewport
+   * or inset change, dispose): coordinates/ownership from the previous
+   * scene must fail closed until a fresh candidate is accepted. Legacy
+   * lastTapRuns clearing stays with the existing call sites.
+   */
+  private clearSceneBindings(): void {
+    this.acceptedBindings = undefined;
+    this.pendingBindings.clear();
   }
 
   /**
@@ -676,10 +819,7 @@ export class ApplicationRuntime {
     }
     if (normalized === "TEXT_EDIT") {
       const edit = validateTextEditEvent(payload);
-      // Controller state can change without a subscribed host repaint. Resolve
-      // that newer value/removal/readOnly state before accepting an old IME echo.
-      this.render();
-      const field = this.requireTextInput(edit);
+      const field = this.requireTextInput(edit, true);
       // Numeric-intent fields fail closed on out-of-contract content (a paste or
       // IME leaking letters into a number field). The draft is not adopted; the
       // handoff republishes authority so the host resyncs its editable.
@@ -690,6 +830,7 @@ export class ApplicationRuntime {
         id: edit.id, sessionId: edit.sessionId, revision: nextTextRevision(previous.revision),
         text: edit.text, selection: edit.selection, composing: edit.composing,
       };
+      this.textInputEpoch++;
       this.activeTextInput = next;
       if (edit.text !== previous.text) {
         try {
@@ -705,8 +846,7 @@ export class ApplicationRuntime {
     }
     if (normalized === "TEXT_BLUR" || normalized === "TEXT_SUBMIT") {
       const identity = validateTextInputIdentity(payload);
-      this.render();
-      const field = this.requireTextInput(identity);
+      const field = this.requireTextInput(identity, normalized === "TEXT_SUBMIT");
       this.endTextInput();
       if (normalized === "TEXT_SUBMIT") {
         // Plan A2: "next" advances focus to the following editable field in
@@ -714,10 +854,25 @@ export class ApplicationRuntime {
         // navigate; an automatic transfer must never land on a DIFFERENT
         // route's field that happens to sort after the origin id.
         const originRoute = this.current;
+        const authority = this.sceneAcceptanceActive ? this.acceptedBindings : undefined;
         field.props.onSubmitted?.();
         if (field.props.inputAction === "next" && this.current === originRoute) {
-          this.render();
-          this.transferTextInputFocus(field.props.id);
+          if (authority) {
+            if (this.acceptedBindings !== authority) return;
+            // Next belongs to the submitted scene, not the latest render.
+            // Verify that live layout still has the same successor (the
+            // callback may remove/reorder fields) without publishing it.
+            const target = this.nextEditableField(authority.textFields, field.props.id);
+            if (target) {
+              const live = this.lowerCurrentScreen(() => undefined).textFields;
+              const liveTarget = this.nextEditableField(new Map(live.map((binding) => [binding.props.id, binding])), field.props.id);
+              if (liveTarget?.props.id === target.props.id) this.focusTextInput(liveTarget);
+            }
+          } else {
+            this.render();
+            const target = this.nextEditableField(this.textFields, field.props.id);
+            if (target) this.focusTextInput(target);
+          }
         }
       }
       return;
@@ -729,59 +884,112 @@ export class ApplicationRuntime {
           : typeof (payload as { id?: unknown } | undefined)?.id === "number"
             ? ((payload as { id: number }).id as number)
             : NaN;
-      if (!Number.isInteger(id) || id < 0 || id >= this.lastTapRuns.length) {
+      const sceneGen = (payload as { sceneGen?: unknown } | undefined)?.sceneGen;
+      // P1-01: a generation-tagged gesture (host knows the protocol)
+      // routes ONLY through the pinned accepted bindings for exactly
+      // that generation. Rejected/stale/unknown generations, and an
+      // accepted scene whose route is no longer live (state navigated
+      // under it), fail closed — correct binding or no action, never a
+      // different scene's callback. Untagged payloads are the explicit
+      // legacy-host path and keep the latest-render table.
+      let tapRuns = this.lastTapRuns;
+      if (sceneGen !== undefined) {
+        const accepted = this.acceptedBindings;
+        if (
+          typeof sceneGen !== "number" ||
+          accepted === undefined ||
+          accepted.sceneGen !== sceneGen ||
+          accepted.route !== this.current
+        ) {
+          throw new ApplicationRuntimeError(
+            "TAP_TARGET_UNKNOWN",
+            `tap payload ${JSON.stringify(payload ?? null)} names scene generation ${String(sceneGen)}, which is not the accepted live generation (${accepted?.sceneGen ?? "none"})`
+          );
+        }
+        tapRuns = accepted.tapRuns;
+      }
+      if (!Number.isInteger(id) || id < 0 || id >= tapRuns.length) {
         throw new ApplicationRuntimeError(
           "TAP_TARGET_UNKNOWN",
-          `tap payload ${JSON.stringify(payload ?? null)} does not name a run in the current scene (${this.lastTapRuns.length} runs)`
+          `tap payload ${JSON.stringify(payload ?? null)} does not name a run in the current scene (${tapRuns.length} runs)`
         );
       }
-      this.lastTapRuns[id]!();
+      tapRuns[id]!();
       return;
     }
     throw new ApplicationRuntimeError("UNKNOWN_ACTION", `unknown dispatch verb "${action}"`);
   }
 
-  private focusTextInput(id: string): void {
+  private focusTextInput(field: TextFieldBinding | undefined): void {
     this.assertLive();
-    const field = this.textFields.get(id);
     if (!field || field.props.readOnly) {
-      throw new TextInputError("STALE_TEXT_SESSION", `TextField "${id}" is not editable in the current scene`);
+      throw new TextInputError("STALE_TEXT_SESSION", "TextField is not editable in this scene");
     }
+    const id = field.props.id;
     if (this.activeTextInput?.id === id) return;
     const sessionId = this.nextTextSessionId;
     if (!Number.isSafeInteger(sessionId)) {
       throw new TextInputError("INVALID_TEXT_EDIT", "Text input session identities are exhausted");
     }
     this.nextTextSessionId++;
+    this.textInputEpoch++;
     const text = field.props.value;
     this.activeTextInput = { id, sessionId, revision: 0, text,
       selection: { base: text.length, extent: text.length }, composing: null };
   }
 
-  /** IME "next": advance to the following editable field in layout order. */
-  private transferTextInputFocus(fromId: string): void {
-    this.assertLive();
-    const ids = [...this.textFields.keys()];
-    const origin = ids.indexOf(fromId);
-    if (origin < 0) return; // the submitted field left the scene during submit
-    for (let cursor = origin + 1; cursor < ids.length; cursor++) {
-      const candidate = this.textFields.get(ids[cursor]!);
-      if (candidate && !candidate.props.readOnly) {
-        this.focusTextInput(ids[cursor]!);
-        return;
-      }
+  /** IME "next": find the following editable field in layout order. */
+  private nextEditableField(fields: Map<string, TextFieldBinding>, fromId: string): TextFieldBinding | undefined {
+    let afterOrigin = false;
+    for (const field of fields.values()) {
+      if (afterOrigin && !field.props.readOnly) return field;
+      if (field.props.id === fromId) afterOrigin = true;
     }
+    return undefined;
   }
 
-  private requireTextInput(identity: TextInputIdentity): TextFieldBinding {
+  private requireTextInput(identity: TextInputIdentity, checkLive: boolean): TextFieldBinding {
+    let fields: Map<string, TextFieldBinding>;
+    let published: TextInputSessionState | undefined;
+    const versioned = this.sceneAcceptanceActive || identity.sceneGen !== undefined;
+    if (versioned) {
+      const accepted = this.acceptedBindings;
+      if (!accepted || accepted.route !== this.current ||
+          (identity.sceneGen !== undefined && identity.sceneGen !== accepted.sceneGen)) {
+        throw new TextInputError("STALE_TEXT_SESSION", "Text input callback does not belong to the accepted scene");
+      }
+      fields = accepted.textFields;
+      published = accepted.textInput;
+    } else {
+      // Legacy callers have no acceptance boundary. Reconcile unannounced
+      // controller overwrites/removal/readOnly state before an old IME echo.
+      this.render();
+      fields = this.textFields;
+      published = this.activeTextInput;
+    }
     const active = this.activeTextInput;
-    const field = this.textFields.get(identity.id);
-    if (!active || active.id !== identity.id || active.sessionId !== identity.sessionId ||
+    const field = fields.get(identity.id);
+    if (!published || published.id !== identity.id || published.sessionId !== identity.sessionId ||
+        !active || active.id !== identity.id || active.sessionId !== identity.sessionId ||
         !field || field.props.readOnly) {
       throw new TextInputError("STALE_TEXT_SESSION", "Text input callback belongs to an ended or different session");
     }
-    if (active.revision !== identity.baseRevision) {
+    if (published.revision !== identity.baseRevision || active.revision !== identity.baseRevision) {
       throw new TextInputError("STALE_TEXT_REVISION", "Text input callback does not match the authoritative revision");
+    }
+    if (checkLive && versioned) {
+      // The controller can change without a host repaint. Inspect the live
+      // descriptor without adopting its callbacks or changing scene ownership.
+      const live = this.lowerCurrentScreen(() => undefined).textFields.find(({ props }) => props.id === identity.id)?.descriptor;
+      const accepted = field.descriptor;
+      if (!live?.focused || live.sessionId !== identity.sessionId ||
+          live.keyboardType !== accepted.keyboardType || live.readOnly !== accepted.readOnly ||
+          live.returnAction !== accepted.returnAction) {
+        throw new TextInputError("STALE_TEXT_SESSION", "Text input field is no longer editable under the accepted constraints");
+      }
+      if (live.revision !== identity.baseRevision) {
+        throw new TextInputError("STALE_TEXT_REVISION", "Controlled text changed since the accepted scene");
+      }
     }
     return field;
   }
@@ -789,6 +997,7 @@ export class ApplicationRuntime {
   private endTextInput(): void {
     // Composition already lives in the controlled string; ending a session
     // clears its transient ranges rather than inventing a rollback of app state.
+    this.textInputEpoch++;
     this.activeTextInput = undefined;
   }
 
@@ -928,10 +1137,12 @@ export class ApplicationRuntime {
       const replacements = pending.map(([name, state]) => this.mount(name, { state }));
       for (const session of replacements) this.sessions.set(session.name, session);
     }
+    if ((knownRoute && route !== this.current) || names.includes(this.current)) this.routeEpoch = this.nextSceneGen;
     if (knownRoute) this.current = route;
     // The restored screen has not rendered yet: ids from the previously
     // committed scene must not dispatch against it.
     this.lastTapRuns = [];
+    this.clearSceneBindings();
     this.textFields.clear();
     this.endTextInput();
   }
@@ -966,6 +1177,7 @@ export class ApplicationRuntime {
     this.endTextInput();
     this.textFields.clear();
     this.lastTapRuns = [];
+    this.clearSceneBindings();
     this.abort.abort();
     this.disposedState = true;
   }

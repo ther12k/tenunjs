@@ -1272,7 +1272,9 @@
         color: C.primary
       });
     }
-    ctx.ops.push(descriptor);
+    // Keep this fixture's legacy ownerless handoff while emitting the same
+    // stable outline roles as the current TextField renderer.
+    ctx.ops.push({ ...descriptor, outlineColors: { resting: C.outline, focused: C.primary } });
     let focusTapId;
     if (!props.readOnly) {
       focusTapId = addTap(ctx, x, y, w, h, () => {

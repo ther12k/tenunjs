@@ -42,9 +42,12 @@
     }
 
     if (action === "SET_FIELD") {
-      if (payload.field === "title") state.title = payload.value || "";
-      if (payload.field === "details") state.details = payload.value || "";
-      render();
+      // Do not turn a malformed SET_FIELD into an explicit draft clear.
+      if (payload && typeof payload.value === "string") {
+        if (payload.field === "title") state.title = payload.value;
+        if (payload.field === "details") state.details = payload.value;
+        render();
+      }
     } else if (action === "ADD_ENTRY") {
       if (state.title && state.title.trim().length > 0) {
         state.entries.push({

@@ -151,7 +151,7 @@ class MainActivity : Activity() {
                         fallback()
                         return@OnBackInvokedCallback
                     }
-                    surfaceView?.syncFromScene(eng.getLatestScene())
+                    surfaceView?.syncFromEngine(eng)
                     surfaceView?.redraw()
                 },
             )
@@ -447,7 +447,7 @@ class MainActivity : Activity() {
                 mainHandler.post {
                     this.engine?.let { eng ->
                         eng.dispatchAction(action, payloadJson)
-                        surfaceView?.syncFromScene(eng.getLatestScene())
+                        surfaceView?.syncFromEngine(eng)
                         surfaceView?.redraw()
                     }
                 }
@@ -502,7 +502,7 @@ class MainActivity : Activity() {
                         mainHandler.post {
                             this.engine?.let { eng ->
                                 eng.dispatchAction(action, payloadJson)
-                                surfaceView?.syncFromScene(eng.getLatestScene())
+                                surfaceView?.syncFromEngine(eng)
                                 surfaceView?.redraw()
                             }
                         }
@@ -526,7 +526,7 @@ class MainActivity : Activity() {
                 mainHandler.post {
                     this.engine?.let { eng ->
                         eng.dispatchAction(action, payloadJson)
-                        surfaceView?.syncFromScene(eng.getLatestScene())
+                        surfaceView?.syncFromEngine(eng)
                         surfaceView?.redraw()
                     }
                 }
@@ -601,7 +601,7 @@ class MainActivity : Activity() {
                 { eng -> eng === this.engine && !eng.isDisposed },
             ) {
                 requesting.dispatchAction("TIMER", "{}")
-                surfaceView?.syncFromScene(requesting.getLatestScene())
+                surfaceView?.syncFromEngine(requesting)
                 surfaceView?.redraw()
             }
             if (scheduled) "true" else null
@@ -919,7 +919,7 @@ class MainActivity : Activity() {
                 val eng = this.engine
                 if (eng != null) {
                     eng.dispatchAction("SAVE_PROGRAM", payload)
-                    surfaceView?.syncFromScene(eng.getLatestScene())
+                    surfaceView?.syncFromEngine(eng)
                     surfaceView?.redraw()
                 } else {
                     bleService?.write("SET $slotKey $next")
@@ -949,7 +949,7 @@ class MainActivity : Activity() {
             org.json.JSONObject(reply).optBoolean("handled", false)
         }.getOrDefault(false)
         if (!handled) return super.onBackPressed()
-        surfaceView?.syncFromScene(eng.getLatestScene())
+        surfaceView?.syncFromEngine(eng)
         surfaceView?.redraw()
     }
 

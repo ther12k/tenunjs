@@ -50,7 +50,7 @@ Steps and required behavior:
 | `workout.set.<entryId>.<setId>.complete` | complete-set button |
 | `workout.set.<entryId>.<setId>.step.weight.up` / `.down` | stepper buttons |
 | `workout.set.<entryId>.<setId>.step.reps.up` / `.down` | stepper buttons |
-| `rest.pause` / `rest.resume` / `rest.skip` | countdown controls |
+| `rest.pause.<completedSetId>` / `rest.resume.<completedSetId>` / `rest.skip.<completedSetId>` | countdown controls, scoped to the set that started this rest |
 
 ### Stable semantics identifiers
 
@@ -59,7 +59,7 @@ Steps and required behavior:
 | `workout.title` | header | screen title |
 | `workout.entry.<entryId>.exercise` | text | exercise name |
 | `workout.set.<entryId>.<setId>.status` | text | `liveRegion` on rest completion announcement |
-| `rest.ring` | text | countdown value, **not** a live region (no per-second announcements) |
+| `rest.ring.<completedSetId>` | text | countdown value, **not** a live region (no per-second announcements) |
 
 ## Journey 2 — workout and exercise picker (Gate B, Milestone B)
 

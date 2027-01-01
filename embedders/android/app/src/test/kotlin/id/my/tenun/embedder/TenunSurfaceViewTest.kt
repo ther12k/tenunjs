@@ -57,72 +57,9 @@ class TenunSurfaceViewTest {
     }
 
     @Test
-    fun testSyncFromScene() {
-        // Mirrors TenunSurfaceView.syncFromScene semantics (kept in sync by
-        // hand; the view itself cannot be instantiated on the JVM):
-        //  - non-empty scene values do NOT overwrite local field text (the JS
-        //    application is the state authority; the view renders its own
-        //    editing state),
-        //  - an EMPTY scene value against non-empty local text resets the
-        //    field (the app clears state only in ADD_ENTRY),
-        //  - listItems rebuild the entries list.
-        val titleField = EditableFieldState()
-        val detailsField = EditableFieldState()
-        val entries = mutableListOf<String>()
-
-        fun syncFromScene(sceneJson: String) {
-            val root = org.json.JSONObject(sceneJson)
-            val children = root.getJSONObject("root").getJSONArray("children")
-            entries.clear()
-            for (i in 0 until children.length()) {
-                val node = children.getJSONObject(i)
-                when (node.getString("type")) {
-                    "input" -> {
-                        val f = node.getString("field")
-                        val v = node.getString("value")
-                        if (f == "title" && v.isEmpty() && titleField.displayText.isNotEmpty()) titleField.reset()
-                        if (f == "details" && v.isEmpty() && detailsField.displayText.isNotEmpty()) detailsField.reset()
-                    }
-                    "listItem" -> {
-                        val t = node.getString("title")
-                        val d = node.getString("details")
-                        entries.add(if (d.isNotEmpty()) "$t - $d" else t)
-                    }
-                }
-            }
-        }
-
-        // Scene echoing non-empty values while the user is typing: local
-        // editing state must be preserved, not replaced.
-        titleField.commit("Buy Milk")
-        detailsField.commit("2 Gallons")
-        syncFromScene(
-            """
-            {
-              "root": {
-                "id": 0,
-                "type": "column",
-                "children": [
-                  { "id": 1, "type": "input", "field": "title", "value": "Buy Milk" },
-                  { "id": 2, "type": "input", "field": "details", "value": "2 Gallons" },
-                  { "id": 3, "type": "button", "text": "Add Entry", "action": "ADD_ENTRY" },
-                  { "id": 100, "type": "listItem", "title": "First Item", "details": "Notes" }
-                ]
-              },
-              "entryCount": 1
-            }
-            """.trimIndent()
-        )
-        assertEquals("Buy Milk", titleField.displayText)
-        assertEquals("2 Gallons", detailsField.displayText)
-        assertEquals(1, entries.size)
-        assertEquals("First Item - Notes", entries[0])
-
-        // Post-ADD_ENTRY scene on the FIRST add: both values empty, first
-        // listItem present, local entries list still empty before this sync.
-        // Regression for the first-add clearing defect: the reset must not
-        // depend on the entries list already being non-empty.
-        syncFromScene(
+    fun firstLegacyAddResetsBothFields() {
+        // ADD_ENTRY clears both drafts even when there were no prior entries.
+        val added = LegacySceneCandidate.prepare(
             """
             {
               "root": {
@@ -137,12 +74,13 @@ class TenunSurfaceViewTest {
               },
               "entryCount": 1
             }
-            """.trimIndent()
-        )
-        assertEquals("", titleField.displayText)
-        assertEquals("", detailsField.displayText)
-        assertEquals(1, entries.size)
-        assertEquals("Buy Milk - 2 Gallons", entries[0])
+            """.trimIndent(),
+            titleDisplayText = "Buy Milk",
+            detailsDisplayText = "2 Gallons"
+        )!!
+        assertTrue(added.resetTitle)
+        assertTrue(added.resetDetails)
+        assertEquals(listOf("Buy Milk - 2 Gallons"), added.entries)
     }
 
     @Test
@@ -269,6 +207,233 @@ class TenunSurfaceViewTest {
         // renderScene's policy: current==null && hasRejection -> incompatible
         // state screen; the notes screen only renders when hasRejection is
         // false and no display list was ever committed.
+    }
+
+    @Test
+    fun testSceneGenerationSurvivesRejectedCandidate() {
+        // P1-01: the retained scene keeps ITS generation after a rejected
+        // candidate, so gesture tagging names the accepted bindings.
+        val holder = SceneHolder()
+        val sceneA = """
+        {
+          "tenun": "display-list", "version": 1, "sceneGen": 41,
+          "designWidth": 720, "contentHeight": 900, "background": "#101014",
+          "ops": [ { "op": "text", "x": 40, "y": 60, "text": "Scene A", "size": 30, "weight": 700, "color": "#F2F2F7" } ],
+          "taps": [ { "x": 0, "y": 0, "w": 720, "h": 96, "action": "tap", "payload": { "id": 0 } } ]
+        }
+        """.trimIndent()
+        assertEquals(SceneHolder.Outcome.APPLIED, holder.apply(sceneA))
+        assertEquals(41L, holder.current!!.sceneGen)
+
+        val candidateB = """
+        {
+          "tenun": "display-list", "version": 1, "sceneGen": 42,
+          "designWidth": 720, "contentHeight": 900, "background": "#101014",
+          "ops": [ { "op": "hologram", "x": 1 } ],
+          "taps": [ { "x": 0, "y": 0, "w": 720, "h": 96, "action": "tap", "payload": { "id": 0 } } ]
+        }
+        """.trimIndent()
+        assertEquals(SceneHolder.Outcome.REJECTED, holder.apply(candidateB))
+        assertEquals(41L, holder.current!!.sceneGen)
+        assertEquals(42L, DisplayListScene.declaredSceneGen(candidateB))
+    }
+
+    @Test
+    fun testVersionedSceneKeepsItsSourceUntilReplacementAcknowledges() {
+        val holder = SceneHolder()
+        val a = Any()
+        val b = Any()
+        val scene = """{"tenun":"display-list","version":1,"sceneGen":1,"ops":[],"taps":[]}"""
+        var acks = 0
+        assertEquals(SceneHolder.Outcome.APPLIED, holder.apply(scene, a) { acks++; it == 1L })
+        assertTrue(holder.isOwnedBy(a))
+        assertEquals(SceneHolder.Outcome.APPLIED, holder.apply(scene, a) { acks++; false })
+        assertEquals(1, acks) // exact recovery replay needs no duplicate ack
+        assertEquals(SceneHolder.Outcome.REJECTED, holder.apply(scene, b) { acks++; false })
+        assertEquals(2, acks) // even identical bytes from B must be acknowledged by B
+        assertTrue(holder.isOwnedBy(a))
+        assertFalse(holder.isOwnedBy(b))
+        assertEquals(SceneHolder.Outcome.APPLIED, holder.apply(scene, b) { it == 1L })
+        assertFalse(holder.isOwnedBy(a))
+        assertTrue(holder.isOwnedBy(b))
+    }
+
+    @Test
+    fun touchSceneSurvivesRejectionAndExactReplayButNotReplacement() {
+        val holder = SceneHolder()
+        val engine = Any()
+        val a = """{"tenun":"display-list","sceneGen":1,"ops":[]}"""
+        val b = """{"tenun":"display-list","sceneGen":2,"ops":[]}"""
+        val c = """{"tenun":"display-list","sceneGen":3,"ops":[]}"""
+        assertEquals(SceneHolder.Outcome.APPLIED, holder.apply(a, engine))
+        val down = holder.current!!
+        assertEquals(SceneHolder.Outcome.REJECTED, holder.apply(b, engine) { false })
+        assertTrue(holder.ownsScene(engine, down))
+        assertEquals(SceneHolder.Outcome.APPLIED, holder.apply(a, engine) { error("replay must not ack") })
+        assertTrue(holder.ownsScene(engine, down))
+        assertEquals(SceneHolder.Outcome.APPLIED, holder.apply(c, engine))
+        assertFalse(holder.ownsScene(engine, down))
+        assertFalse(holder.ownsScene(Any(), holder.current!!))
+    }
+
+    @Test
+    fun painterRetirementRunsAfterAckButBeforePublishingOnlyAReplacement() {
+        val retiredOwners = mutableListOf<Long?>()
+        lateinit var holder: SceneHolder
+        holder = SceneHolder { retiredOwners.add(holder.current?.sceneGen) }
+        val engine = Any()
+        fun scene(gen: Long) = """{"tenun":"display-list","sceneGen":$gen,"ops":[]}"""
+        holder.apply(scene(1), engine)
+        holder.apply(scene(1), engine) { error("replay must not ack") }
+        holder.apply(scene(2), engine) { false }
+        assertEquals(listOf<Long?>(null), retiredOwners)
+        holder.apply(scene(3), engine) {
+            assertEquals(listOf<Long?>(null), retiredOwners) // not retired during ack
+            true
+        }
+        assertEquals(listOf(null, 1L), retiredOwners) // previous scene still current at retirement
+        assertEquals(3L, holder.current!!.sceneGen)
+    }
+
+    @Test
+    fun legacyTouchSceneUsesCommitIdentityEvenWhenUnstampedBytesMatch() {
+        val holder = SceneHolder()
+        val engine = Any()
+        val scene = """{"tenun":"display-list","ops":[]}"""
+        assertEquals(SceneHolder.Outcome.APPLIED, holder.apply(scene, engine))
+        val down = holder.current!!
+        assertTrue(holder.ownsScene(engine, down))
+        assertEquals(SceneHolder.Outcome.APPLIED, holder.apply(scene, engine))
+        assertEquals(down, holder.current) // structurally equal is not the same commitment
+        assertFalse(holder.ownsScene(engine, down))
+    }
+
+    @Test
+    fun testMalformedSceneGenerationRejectsWholeScene() {
+        val holder = SceneHolder()
+        for (bad in listOf("\"41\"", "null", "0", "-1", "1.5", "9007199254740992", "1e30")) {
+            val scene = """
+            {
+              "tenun": "display-list", "version": 1, "sceneGen": $bad,
+              "designWidth": 720, "contentHeight": 900, "background": "#101014",
+              "ops": [], "taps": []
+            }
+            """.trimIndent()
+            assertEquals(SceneHolder.Outcome.REJECTED, holder.apply(scene))
+            assertNull(holder.current)
+        }
+        // Absent generation stays a valid legacy scene.
+        val legacy = """
+        {
+          "tenun": "display-list", "version": 1,
+          "designWidth": 720, "contentHeight": 900, "background": "#101014",
+          "ops": [], "taps": []
+        }
+        """.trimIndent()
+        assertEquals(SceneHolder.Outcome.APPLIED, holder.apply(legacy))
+        assertNull(holder.current!!.sceneGen)
+    }
+
+    @Test
+    fun generationStampedRootCannotSupersedeDisplayListAsLegacy() {
+        val holder = SceneHolder()
+        val a = """{"tenun":"display-list","sceneGen":1,"ops":[]}"""
+        assertEquals(SceneHolder.Outcome.APPLIED, holder.apply(a))
+        val retained = holder.current
+        for (stamp in listOf("2", "null", "\"2\"")) {
+            val b = """{"sceneGen":$stamp,"root":{"children":[]}}"""
+            assertEquals(SceneHolder.Outcome.REJECTED, holder.apply(b))
+            assertTrue(retained === holder.current)
+        }
+    }
+
+    @Test
+    fun testLegacyCandidatePreparesWholeSceneBeforeCommit() {
+        // F-LEGACY-SCENE-ATOMICITY: preparation extracts every commit
+        // effect up front — entries in order, last button label, and the
+        // ADD_ENTRY field resets — without touching incumbent state.
+        val candidate = LegacySceneCandidate.prepare(
+            """
+            { "root": { "children": [
+              { "type": "input", "field": "title", "value": "" },
+              { "type": "input", "field": "details", "value": "still typing" },
+              { "type": "listItem", "title": "Buy Milk", "details": "2 Gallons" },
+              { "type": "listItem", "title": "Solo" },
+              { "type": "button", "text": "Add" },
+              { "type": "button", "text": "Add Entry" }
+            ] } }
+            """.trimIndent(),
+            titleDisplayText = "Buy Milk",
+            detailsDisplayText = "2 Gallons"
+        )!!
+        assertEquals(listOf("Buy Milk - 2 Gallons", "Solo"), candidate.entries)
+        assertEquals("Add Entry", candidate.buttonLabel)
+        assertTrue(candidate.resetTitle)
+        assertFalse(candidate.resetDetails)
+
+        // No button child retains the incumbent label; an empty scene
+        // value against empty local text resets nothing.
+        val bare = LegacySceneCandidate.prepare(
+            """{ "root": { "children": [
+              { "type": "input", "field": "title", "value": "" }
+            ] } }""",
+            titleDisplayText = "",
+            detailsDisplayText = ""
+        )!!
+        assertEquals(emptyList<String>(), bare.entries)
+        assertNull(bare.buttonLabel)
+        assertFalse(bare.resetTitle)
+        assertFalse(bare.resetDetails)
+    }
+
+    @Test
+    fun testMalformedLegacyCandidatePreparesToNull() {
+        // Every malformed shape must fail preparation (the view then
+        // returns false with the incumbent intact), including a bad
+        // child AFTER valid children that the old path had already
+        // applied before throwing.
+        val malformed = listOf(
+            "not json",
+            """{ "entryCount": 0 }""",
+            """{ "root": { "children": {} } }""",
+            """{ "root": { "children": [ "oops" ] } }""",
+            """{ "root": { "children": [ 42 ] } }""",
+            """{ "root": { "children": [ null ] } }""",
+            """{ "root": { "children": [ {} ] } }""",
+            """{ "root": { "children": [ {"type":"input","value":""} ] } }""",
+            """{ "root": { "children": [ {"type":"button"} ] } }""",
+            """{ "root": { "children": [ {"type":"listItem","title":null} ] } }""",
+            """{ "root": { "children": [ {"type":"listItem","title":"A","details":false} ] } }""",
+            """{ "root": { "children": [
+              { "type": "listItem", "title": "Kept?", "details": "" },
+              { "type": "button", "text": "Partial" },
+              [ "nested", "array" ]
+            ] } }"""
+        )
+        for (scene in malformed) {
+            assertNull(
+                "malformed legacy candidate must not prepare: $scene",
+                LegacySceneCandidate.prepare(scene, "local title", "local details")
+            )
+        }
+    }
+
+    @Test
+    fun legacyInputResetRequiresAnExplicitEmptyString() {
+        fun candidate(field: String, inputFields: String) = LegacySceneCandidate.prepare(
+            """{"root":{"children":[{"type":"listItem","title":"Existing note"},
+                {"type":"input","field":"$field"$inputFields}]}}""", "local title", "local details"
+        )
+        for (field in listOf("title", "details")) {
+            for (fields in listOf("", ",\"value\":null", ",\"value\":false", ",\"value\":[]")) {
+                assertNull("invalid $field value must reject the whole candidate: $fields", candidate(field, fields))
+            }
+            val clear = candidate(field, ",\"value\":\"\"")!!
+            assertEquals(field == "title", clear.resetTitle)
+            assertEquals(field == "details", clear.resetDetails)
+            assertEquals(listOf("Existing note"), clear.entries)
+        }
+        assertNull(candidate("title", ""","value":""}, {"type":"input","field":"title","value":"draft""""))
     }
 
     @Test

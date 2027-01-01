@@ -104,11 +104,21 @@ describe("TN-160 text input boundary", () => {
       { composing: undefined }, { focused: true, sessionId: 0 }, { focused: false },
       { sessionId: Number.MAX_SAFE_INTEGER + 1 }, { revision: -1 }, { revision: 1.2 },
       { readOnly: true }, { keyboardType: "password" }, { returnAction: "send" },
-      { label: null }, { fixed: 1 }, { anchor: "left" }, { anchorSize: Infinity },
+      { label: null }, { placeholder: null }, { placeholder: 7 },
+      { outlineColors: null }, { outlineColors: {} }, { outlineColors: { resting: "#80859A", focused: 1 } },
+      { fixed: 1 }, { anchor: "left" }, { anchorSize: Infinity },
     ]) {
       expectCode(() => validateTextInputOp({ ...descriptor(), ...patch }), "INVALID_TEXT_INPUT");
       expect(textInputContractError({ ...descriptor(), ...patch })).not.toBe(null);
     }
+  });
+
+  test("outline paint roles are independently snapshotted", () => {
+    const outlineColors = { resting: "#80859A", focused: "#4059B8" };
+    const input = validateTextInputOp(descriptor({ outlineColors }));
+    outlineColors.focused = "#ff0000";
+    expect(input.outlineColors).toEqual({ resting: "#80859A", focused: "#4059B8" });
+    expect(Object.isFrozen(input.outlineColors)).toBe(true);
   });
 
   test("getter inputs are read once and copied before validation", () => {
@@ -166,14 +176,19 @@ describe("TN-160 text input boundary", () => {
 describe("TN-160 ordinary TextField lowering", () => {
   test("emits a required input descriptor and matching ordinary focus tap", () => {
     const f = fixture();
-    expect(f.field()).toMatchObject({ x: 10, y: 10, w: 300, h: 72, text: "Plan",
-      label: "Title", focused: false, sessionId: 0, revision: 0, composing: null });
+    const resting = f.field();
+    expect(resting).toMatchObject({ x: 10, y: 10, w: 300, h: 72, text: "Plan",
+      label: "Title", focused: false, sessionId: 0, revision: 0, composing: null,
+      outlineColors: { resting: "#474B5A", focused: "#3366FF" } });
+    expect(f.scene().ops.find((op) => op.op === "outline")).toMatchObject({ color: resting.outlineColors!.resting, width: 1 });
     expect(f.scene().ops.some((op) => op.op === "text" && op.text === "Plan")).toBe(true);
     expect(f.componentCalls()).toBe(1);
     const first = f.focus();
     expect(first.focused).toBe(true);
     expect(first.sessionId).toBeGreaterThan(0);
     expect(first.revision).toBe(0);
+    expect(first.outlineColors).toEqual(resting.outlineColors);
+    expect(f.scene().ops.find((op) => op.op === "outline")).toMatchObject({ color: first.outlineColors!.focused, width: 2 });
     expect(f.scene().ops.some((op) => op.op === "line" && op.x1 === op.x2)).toBe(true);
     expect(f.focus().sessionId).toBe(first.sessionId);
   });
@@ -206,6 +221,24 @@ describe("TN-160 ordinary TextField lowering", () => {
     expect(texts).toHaveLength(2);
     for (const text of texts) {
       expect(text.clip).toEqual({ x: 12, y: 2, w: 66, h: 68 });
+    }
+  });
+
+  test("fractional field bounds preserve the label and identify the emitted placeholder", () => {
+    const layout = (value: string, focused: boolean) => layoutScreen(theme,
+      jsx(SizedBox, { width: 57.6, height: 60,
+        child: jsx(TextField, { id: "title", label: "Title", placeholder: "Go now", value, onChanged: () => undefined }) }),
+      320, focused ? { active: { id: "title", sessionId: 1, revision: 0, text: value,
+        selection: { base: value.length, extent: value.length }, composing: null }, focus: () => undefined } : undefined);
+    for (const focused of [false, true]) {
+      for (const value of ["", "OK"]) {
+        const { scene } = layout(value, focused);
+        const input = scene.ops.find((op) => op.op === "text-input");
+        expect(input).toMatchObject({ w: 57.6, h: 60, label: "Title", placeholder: "Go now", text: value, focused });
+        expect(validateTextInputOp(input).placeholder).toBe("Go now");
+        const text = scene.ops.filter((op) => op.op === "text");
+        expect(text.map((op) => op.text)).toEqual(["Title", value || "Go "]);
+      }
     }
   });
 

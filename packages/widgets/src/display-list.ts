@@ -374,8 +374,8 @@ export interface SemanticState {
  * GestureDetector's caption) does not double-emit.
  */
 export interface SemanticNode extends FixedPosition {
-  /** Stable paint-state key: app-supplied, else derived from the bounds
-   *  (stable while the node keeps its geometry — the ScrollView id rule). */
+  /** App-supplied control ID (not a list slot), or `sem@…` for bounds-derived
+   *  layout IDs that cannot establish action continuity across commits. */
   id: string;
   role: SemanticRole;
   /** Primary announcement text (a widget's visible label/caption). */
@@ -398,13 +398,19 @@ export interface SemanticNode extends FixedPosition {
 
 /**
  * The semantics projection riding an atomic scene commit (TN-179). The
- * projection is a pure function of the scene: hosts pair stable node ids
- * with their OWN commit counter (the generation) to restore accessibility
- * focus across swaps — a scene-carried counter would make identical
- * layouts differ byte-wise and break host-parity gates.
+ * layout projection is deterministic. The runtime can add a scope for
+ * app-supplied IDs so a new route activation cannot inherit action handles.
  */
 export interface SceneSemantics {
   semanticsVersion: 1;
+  /**
+   * Opaque screen-session identity (route + epoch), stamped by the runtime
+   * and unchanged by ordinary repaints. A changed owner retires the whole
+   * virtual tree. Bounds-derived action handles retire on replacement even
+   * within an owner. Without an owner, no action handle can persist across
+   * replacements. Older hosts may ignore this optional field.
+   */
+  ownerId?: string;
   nodes: SemanticNode[];
 }
 
@@ -454,6 +460,17 @@ export interface DisplayListScene {
    * snapshots.
    */
   transition?: SceneTransition;
+  /**
+   * P1-01: monotonic candidate generation stamped by the host handoff at
+   * commit time (rendering alone does not publish). Hosts that know it
+   * acknowledge acceptance/rejection per generation and tag gesture
+   * dispatch with the ACCEPTED scene's generation, so a rejected
+   * candidate can never dispatch its callbacks against the retained
+   * scene. Optional and ignored by hosts that predate it (unknown
+   * top-level field precedent); absent means legacy unversioned dispatch.
+   * Never part of state snapshots.
+   */
+  sceneGen?: number;
 }
 
 /** A requested route transition, normalized before it reaches a scene. */
@@ -1663,9 +1680,10 @@ function placeTextField(ctx: InternalContext, rawProps: unknown, x: number, y: n
     throw new TextInputError("DUPLICATE_TEXT_FIELD", `TextField id "${props.id}" appears more than once in a screen`);
   }
   ctx.textFieldIds.add(props.id);
-  const descriptor = textInputDescriptor(props, { x, y, w, h }, ctx.textInput?.active);
-  ctx.textFields.push({ props, descriptor });
   const C = ctx.palette;
+  const outlineColors = { resting: C.outline, focused: C.primary };
+  const descriptor = textInputDescriptor(props, { x, y, w, h }, ctx.textInput?.active, outlineColors);
+  ctx.textFields.push({ props, descriptor });
   // Legacy roles have dark defaults. This ordinary field follows the active
   // theme's paired surface/text values without changing global role semantics.
   const surface = ctx.theme.colors?.surfaceRaised ?? ctx.theme.colors?.surface ?? C.surfaceContainer;
@@ -1680,7 +1698,7 @@ function placeTextField(ctx: InternalContext, rawProps: unknown, x: number, y: n
   const radius = Math.min(8, w / 2, h / 2);
   ctx.ops.push({ op: "rect", x, y, w, h, r: radius, color: surface });
   ctx.ops.push({ op: "outline", x, y, w, h, r: radius,
-    color: descriptor.focused ? C.primary : C.outline, width: descriptor.focused ? 2 : 1 });
+    color: descriptor.focused ? outlineColors.focused : outlineColors.resting, width: descriptor.focused ? 2 : 1 });
   if (props.label && innerWidth > 0 && h > 0) {
     const labelSize = Math.min(12, size);
     ctx.ops.push({ op: "text", x: x + inset, y: y + Math.min(h, 17),
@@ -1698,7 +1716,7 @@ function placeTextField(ctx: InternalContext, rawProps: unknown, x: number, y: n
     selected = { x: left, y: textTop, w: right - left, h: Math.max(0, Math.min(h, size * 1.2)) };
     ctx.ops.push({ op: "rect", ...selected, r: 0, color: C.primaryContainer });
   }
-  const shown = descriptor.text || props.placeholder;
+  const shown = descriptor.text || descriptor.placeholder || "";
   const window = fieldTextWindow(shown, size, innerWidth, descriptor.text ? offset : 0);
   if (window.text && h > 0) {
     const text: TextOp = { op: "text", x: x + inset + window.x, y: baseline, text: window.text,
@@ -2480,8 +2498,8 @@ export function layoutScreen(
         ...(transparent ? { transparent: true as const } : {}),
         ops: ctx.ops,
         taps: ctx.tapRegions,
-        // TN-179: the semantics projection rides every atomic commit and
-        // is a pure function of the scene (host-side generations).
+        // TN-179: layout emits a deterministic semantics projection. The
+        // runtime stamps its route owner when proposing a scene.
         semantics: {
           semanticsVersion: 1 as const,
           nodes: ctx.semantics,

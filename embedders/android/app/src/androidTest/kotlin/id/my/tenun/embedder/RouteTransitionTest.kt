@@ -115,6 +115,84 @@ class RouteTransitionTest {
     }
 
     @Test
+    fun transitionSuppressesTouchAndAccessibilityUntilSettled() {
+        val bundle = """
+            (function () {
+              var count = 0;
+              globalThis.__tenun_dispatch_action = function(action, payload) {
+                if (action === 'COUNT') return String(count);
+                if (action.toLowerCase() === 'tap') count++;
+                return '{}';
+              };
+              tenun_commit(JSON.stringify({tenun:'display-list',version:1,designWidth:320,
+                contentHeight:480,background:'#101014',ops:[],taps:[]}));
+            })();
+        """.trimIndent()
+        val target = """{"tenun":"display-list","version":1,"designWidth":320,"contentHeight":480,
+            "background":"#101014","ops":[],
+            "taps":[{"x":16,"y":64,"w":96,"h":64,"action":"tap","payload":{"id":0}}],
+            "semantics":{"semanticsVersion":1,"nodes":[{"id":"button","role":"button","label":"Open",
+              "bounds":{"x":16,"y":64,"w":96,"h":64},"actions":[{"name":"press","tapId":0}]}]},
+            "transition":{"kind":"fade","direction":"forward","durationMs":2000}}"""
+        val view = TenunSurfaceView(instrumentation.targetContext)
+        var engine: TenunEngine? = null
+        fun tap() {
+            val now = android.os.SystemClock.uptimeMillis()
+            for (action in listOf(android.view.MotionEvent.ACTION_DOWN, android.view.MotionEvent.ACTION_UP)) {
+                val event = android.view.MotionEvent.obtain(now, now, action, 40f, 80f, 0)
+                try { view.onTouchEvent(event) } finally { event.recycle() }
+            }
+        }
+        try {
+            instrumentation.runOnMainSync {
+                engine = TenunEngine(bundle.toByteArray(Charsets.UTF_8))
+                view.engine = engine
+                view.measure(android.view.View.MeasureSpec.makeMeasureSpec(320, android.view.View.MeasureSpec.EXACTLY),
+                    android.view.View.MeasureSpec.makeMeasureSpec(480, android.view.View.MeasureSpec.EXACTLY))
+                view.layout(0, 0, 320, 480)
+                view.syncFromScene(scene("A"))
+                view.syncFromScene(target)
+                assertTrue(view.isTransitionActiveForTest)
+                tap()
+                val provider = view.accessibilityNodeProvider!!
+                // Enumerate the incoming button's virtual id (never assume
+                // an allocation number), then prove its action is also
+                // suspended while the layer is still interpolating.
+                var buttonId = -1
+                for (id in 1..64) {
+                    val info = provider.createAccessibilityNodeInfo(id) ?: continue
+                    if (info.contentDescription?.toString() == "Open") { buttonId = id; break }
+                }
+                assertTrue("incoming button enumerated", buttonId > 0)
+                assertFalse(provider.performAction(buttonId, android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK, null))
+                assertEquals("0", engine!!.dispatchActionResult("COUNT"))
+            }
+            val deadline = android.os.SystemClock.uptimeMillis() + 5000
+            while (view.isTransitionActiveForTest && android.os.SystemClock.uptimeMillis() < deadline) Thread.sleep(25)
+            assertFalse(view.isTransitionActiveForTest)
+            instrumentation.runOnMainSync {
+                tap()
+                assertEquals("1", engine!!.dispatchActionResult("COUNT"))
+            }
+        } finally {
+            instrumentation.runOnMainSync { view.engine = null; engine?.destroy() }
+        }
+    }
+
+    @Test
+    fun nonTransitionCommitSupersedesInFlightAnimation() {
+        val view = TenunSurfaceView(instrumentation.targetContext)
+        instrumentation.runOnMainSync {
+            view.syncFromScene(scene("A"))
+            view.syncFromScene(scene("B", """{"kind":"fade","direction":"forward","durationMs":5000}"""))
+            assertTrue(view.isTransitionActiveForTest)
+            view.syncFromScene(scene("C"))
+            assertFalse(view.isTransitionActiveForTest)
+            assertEquals("C", labelOf(view))
+        }
+    }
+
+    @Test
     fun malformedTransitionBlocksAreRejectedAndTheSettledSceneStays() {
         val view = TenunSurfaceView(instrumentation.targetContext)
         instrumentation.runOnMainSync {

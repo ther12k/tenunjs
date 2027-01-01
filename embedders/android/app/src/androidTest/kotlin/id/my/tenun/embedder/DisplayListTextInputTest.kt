@@ -1,8 +1,13 @@
 package id.my.tenun.embedder
 
+import android.os.SystemClock
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
+import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.json.JSONObject
@@ -210,6 +215,640 @@ class DisplayListTextInputTest {
     }
 
     @Test
+    fun retainedLegacyConnectionCannotEditReplacementOrReviveAfterSwappingBack() {
+        instrumentation.runOnMainSync {
+            val first = TenunEngine(LEGACY_BUNDLE.toByteArray(Charsets.UTF_8))
+            val second = TenunEngine(LEGACY_BUNDLE.toByteArray(Charsets.UTF_8))
+            val view = TenunSurfaceView(instrumentation.targetContext)
+            fun value(engine: TenunEngine) = engine.dispatchActionResult("TEST_VALUE", "{}")
+            try {
+                view.engine = first
+                val old = connection(view)
+                assertTrue(old.commitText("first", 1))
+                assertEquals("first", value(first))
+                view.engine = second
+                val current = connection(view)
+                assertTrue(current.commitText("next", 1))
+                assertTrue(current.setComposingText("!", 1))
+                assertEquals("next!", value(second))
+                assertFalse(old.commitText("wrong engine", 1))
+                assertFalse(old.setComposingText("wrong composition", 1))
+                assertFalse(old.deleteSurroundingText(1, 0))
+                assertEquals("next!", value(second))
+                assertEquals("next!", view.getActiveFieldState().displayText)
+                assertEquals("first", value(first))
+
+                view.engine = first
+                assertFalse(old.commitText("still retired", 1))
+                assertFalse(current.deleteSurroundingText(1, 0))
+                assertEquals("first", value(first))
+            } finally {
+                view.engine = null
+                first.destroy()
+                second.destroy()
+            }
+        }
+    }
+
+    @Test
+    fun liveLegacyKeysEditSynchronouslyAndNeverReachTheReplacementEditor() {
+        val scenario = ActivityScenario.launch(MainActivity::class.java)
+        lateinit var view: TenunSurfaceView
+        val engines = mutableListOf<TenunEngine>()
+        lateinit var old: InputConnection
+        var windowKeys = 0
+        try {
+            scenario.onActivity { activity ->
+                view = TenunSurfaceView(activity)
+                val legacy = TenunEngine(LEGACY_BUNDLE.toByteArray(Charsets.UTF_8)).also { engines.add(it) }
+                val match = ViewGroup.LayoutParams.MATCH_PARENT
+                activity.addContentView(view, ViewGroup.LayoutParams(match, match))
+                assertTrue(view.requestFocus())
+                view.setOnKeyListener { _, keyCode, _ ->
+                    if (keyCode == KeyEvent.KEYCODE_DEL || keyCode == KeyEvent.KEYCODE_ENTER) windowKeys++
+                    false
+                }
+                view.engine = legacy
+            }
+            instrumentation.waitForIdleSync()
+            scenario.onActivity {
+                old = connection(view)
+                assertTrue(old.commitText("A😀", 1))
+                val now = SystemClock.uptimeMillis()
+                assertFalse(old.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN,
+                    KeyEvent.KEYCODE_DEL, 0, KeyEvent.META_CTRL_ON)))
+                assertEquals("A😀", engines.first().dispatchActionResult("TEST_VALUE", "{}"))
+                assertTrue(old.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL)))
+                assertTrue(old.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL)))
+                assertEquals("A", engines.first().dispatchActionResult("TEST_VALUE", "{}"))
+                assertTrue(old.setComposingText("B", 1))
+                assertFalse(old.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN,
+                    KeyEvent.KEYCODE_ENTER, 0, KeyEvent.META_CTRL_ON)))
+                assertEquals("B", view.getActiveFieldState().composingText)
+                assertFalse(old.setComposingRegion(0, 1))
+                assertTrue(old.finishComposingText())
+                assertEquals("AB", view.getActiveFieldState().committedText)
+                assertEquals("", view.getActiveFieldState().composingText)
+                assertTrue(old.setComposingText("C", 1))
+                assertTrue(old.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER)))
+                assertTrue(old.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER)))
+                assertEquals("ABC", view.getActiveFieldState().committedText)
+                assertEquals("ABC", engines.first().dispatchActionResult("TEST_VALUE", "{}"))
+                assertTrue(old.setComposingText("D", 1))
+                assertTrue(old.performEditorAction(EditorInfo.IME_ACTION_DONE))
+                assertEquals("ABCD", view.getActiveFieldState().committedText)
+
+                // Swap in the same main-thread turn as sendKeyEvent/Done,
+                // before any queued window event would have been delivered.
+                val replacement = TenunEngine(BUNDLE.toByteArray(Charsets.UTF_8)).also { engines.add(it) }
+                view.engine = replacement
+                connection(view)
+            }
+            instrumentation.waitForIdleSync()
+            scenario.onActivity {
+                assertFalse(old.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL)))
+                assertFalse(old.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL)))
+                assertFalse(old.performEditorAction(EditorInfo.IME_ACTION_DONE))
+                assertFalse(old.setComposingRegion(0, 0))
+                assertFalse(old.finishComposingText())
+            }
+            instrumentation.waitForIdleSync()
+            scenario.onActivity {
+                assertEquals("no legacy key reached the window's key target", 0, windowKeys)
+                assertEquals("A😀BC", descriptor(view).text)
+                assertEquals(0L, descriptor(view).revision)
+                assertTrue(descriptor(view).focused)
+            }
+        } finally {
+            try {
+                scenario.onActivity {
+                    if (engines.isNotEmpty()) view.engine = null
+                    engines.forEach { it.destroy() }
+                }
+            } finally {
+                scenario.close()
+            }
+        }
+    }
+
+    @Test
+    fun retiredLegacyConnectionCannotWriteToAnotherFieldInTheSameEngine() {
+        instrumentation.runOnMainSync {
+            val engine = TenunEngine(LEGACY_BUNDLE.toByteArray(Charsets.UTF_8))
+            val view = TenunSurfaceView(instrumentation.targetContext)
+            try {
+                view.engine = engine
+                val title = connection(view)
+                assertTrue(title.setComposingText("title", 1))
+                view.transferFocus("details")
+                assertFalse(title.commitText("wrong field", 1))
+                assertFalse(title.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL)))
+                assertFalse(title.performEditorAction(EditorInfo.IME_ACTION_DONE))
+                assertEquals("title", view.titleField.committedText)
+                assertEquals("", view.detailsField.displayText)
+                assertTrue(connection(view).commitText("details", 1))
+                assertEquals("details", view.detailsField.displayText)
+            } finally {
+                view.engine = null
+                engine.destroy()
+            }
+        }
+    }
+
+    private fun touch(view: TenunSurfaceView, action: Int, y: Float = 30f) {
+        val now = SystemClock.uptimeMillis()
+        val event = MotionEvent.obtain(now, now, action, 20f, y, 0)
+        try {
+            view.onTouchEvent(event)
+        } finally {
+            event.recycle()
+        }
+    }
+
+    @Test
+    fun retainedSceneDoesNotSendInputToReplacementEngineEvenWhenGenerationMatches() {
+        instrumentation.runOnMainSync {
+            val first = TenunEngine(generationBundle(initialVersion = 1))
+            val second = TenunEngine(generationBundle(initialVersion = 999))
+            val view = TenunSurfaceView(instrumentation.targetContext)
+            try {
+                view.engine = first
+                assertEquals(1L, view.committedSceneForTest().first!!.sceneGen!!)
+                val oldConnection = connection(view)
+                touch(view, MotionEvent.ACTION_DOWN)
+                view.engine = second
+                assertEquals(1L, view.committedSceneForTest().first!!.sceneGen!!)
+                touch(view, MotionEvent.ACTION_UP)
+                touch(view, MotionEvent.ACTION_DOWN)
+                touch(view, MotionEvent.ACTION_UP)
+                assertFalse(oldConnection.commitText("wrong engine", 1))
+                view.onWindowFocusChanged(true)
+                assertNull(view.onCreateInputConnection(EditorInfo()))
+                assertEquals(0, generationStats(first).getInt("taps"))
+                assertEquals(0, generationStats(second).getInt("taps"))
+                assertEquals(1, generationStats(second).getInt("rejections"))
+
+                command(view, "TEST_RECOVER")
+                assertEquals(2L, view.committedSceneForTest().first!!.sceneGen!!)
+                touch(view, MotionEvent.ACTION_DOWN)
+                touch(view, MotionEvent.ACTION_UP)
+                assertEquals(1, generationStats(second).getInt("taps"))
+            } finally {
+                view.engine = null
+                first.destroy()
+                second.destroy()
+            }
+        }
+    }
+
+    @Test
+    fun releaseAndScrollStayWithTheirDownSceneForBothWireModes() {
+        instrumentation.runOnMainSync {
+            for (versioned in listOf(true, false)) {
+                val engine = TenunEngine(gestureBundle(versioned))
+                val view = TenunSurfaceView(instrumentation.targetContext)
+                try {
+                    view.layout(0, 0, 320, 200)
+                    view.engine = engine
+                    touch(view, MotionEvent.ACTION_DOWN)
+                    command(view, "TEST_REJECT")
+                    touch(view, MotionEvent.ACTION_UP)
+                    assertEquals("1", engine.dispatchActionResult("TEST_HITS"))
+                    touch(view, MotionEvent.ACTION_DOWN)
+                    command(view, "TEST_REPLACE")
+                    touch(view, MotionEvent.ACTION_MOVE, y = -80f)
+                    assertEquals(0f, view.committedSceneForTest().second, 0f)
+                    val provider = view.accessibilityNodeProvider!!
+                    val (_, item) = findNodeByLabel(provider, "Item")
+                    val bounds = android.graphics.Rect()
+                    item.getBoundsInParent(bounds)
+                    assertEquals("stale drag must not move C's reused scroll region", 30, bounds.top)
+                    touch(view, MotionEvent.ACTION_UP)
+                    // Exercise an independent stale release, with no drag.
+                    touch(view, MotionEvent.ACTION_DOWN)
+                    command(view, "TEST_REPLACE")
+                    touch(view, MotionEvent.ACTION_UP)
+                    assertEquals("1", engine.dispatchActionResult("TEST_HITS"))
+                    touch(view, MotionEvent.ACTION_DOWN)
+                    touch(view, MotionEvent.ACTION_UP)
+                    assertEquals("1,4", engine.dispatchActionResult("TEST_HITS"))
+                } finally {
+                    view.engine = null
+                    engine.destroy()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun holdTimerCannotDispatchToAnAcceptedReplacement() {
+        lateinit var engine: TenunEngine
+        lateinit var view: TenunSurfaceView
+        instrumentation.runOnMainSync {
+            engine = TenunEngine(gestureBundle(versioned = true))
+            view = TenunSurfaceView(instrumentation.targetContext)
+            view.layout(0, 0, 320, 200)
+            view.engine = engine
+            touch(view, MotionEvent.ACTION_DOWN)
+            command(view, "TEST_REPLACE")
+        }
+        try {
+            SystemClock.sleep(android.view.ViewConfiguration.getLongPressTimeout().toLong() + 100L)
+            instrumentation.runOnMainSync {
+                touch(view, MotionEvent.ACTION_UP)
+                assertEquals("", engine.dispatchActionResult("TEST_HITS"))
+                touch(view, MotionEvent.ACTION_DOWN)
+            }
+            SystemClock.sleep(android.view.ViewConfiguration.getLongPressTimeout().toLong() + 100L)
+            instrumentation.runOnMainSync {
+                touch(view, MotionEvent.ACTION_UP)
+                assertEquals("hold:2", engine.dispatchActionResult("TEST_HITS")) // fresh hold; UP suppressed
+            }
+        } finally {
+            instrumentation.runOnMainSync {
+                view.engine = null
+                engine.destroy()
+            }
+        }
+    }
+
+    @Test
+    fun secondPointerCannotInheritTapHoldOrDrag() {
+        var downTime = 0L
+        lateinit var view: TenunSurfaceView
+        lateinit var engine: TenunEngine
+        fun send(action: Int, vararg pointers: Triple<Int, Float, Float>) {
+            if (action == MotionEvent.ACTION_DOWN) downTime = SystemClock.uptimeMillis()
+            val properties = Array(pointers.size) { i -> MotionEvent.PointerProperties().apply {
+                id = pointers[i].first
+                toolType = MotionEvent.TOOL_TYPE_FINGER
+            } }
+            val coordinates = Array(pointers.size) { i -> MotionEvent.PointerCoords().apply {
+                x = pointers[i].second
+                y = pointers[i].third
+                pressure = 1f
+                size = 1f
+            } }
+            val event = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), action, pointers.size,
+                properties, coordinates, 0, 0, 1f, 1f, 0, 0, android.view.InputDevice.SOURCE_TOUCHSCREEN, 0)
+            try { view.onTouchEvent(event) } finally { event.recycle() }
+        }
+        fun itemTop(): Int {
+            val (_, item) = findNodeByLabel(view.accessibilityNodeProvider!!, "Item")
+            val bounds = android.graphics.Rect()
+            item.getBoundsInParent(bounds)
+            return bounds.top
+        }
+        val first = Triple(7, 20f, 30f)
+        val second = Triple(9, 180f, 30f)
+        fun replacePointer() {
+            send(MotionEvent.ACTION_DOWN, first)
+            send(MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), first, second)
+            send(MotionEvent.ACTION_POINTER_UP, first, second) // pointer index 0 leaves
+        }
+        instrumentation.runOnMainSync {
+            engine = TenunEngine(gestureBundle(versioned = true))
+            view = TenunSurfaceView(instrumentation.targetContext)
+            view.layout(0, 0, 320, 200)
+            view.engine = engine
+        }
+        try {
+            instrumentation.runOnMainSync {
+                replacePointer()
+                send(MotionEvent.ACTION_UP, second)
+                assertEquals("neither finger's target is tapped", "", engine.dispatchActionResult("TEST_HITS"))
+                // Separate the hold from the quick release so the old hold
+                // couldn't mask a tap-substitution failure by consuming UP.
+                replacePointer()
+            }
+            SystemClock.sleep(android.view.ViewConfiguration.getLongPressTimeout().toLong() + 100L)
+            instrumentation.runOnMainSync {
+                send(MotionEvent.ACTION_UP, second)
+                assertEquals("the hold timer was canceled", "", engine.dispatchActionResult("TEST_HITS"))
+
+                replacePointer()
+                send(MotionEvent.ACTION_MOVE, Triple(9, 180f, -80f))
+                send(MotionEvent.ACTION_CANCEL, second)
+                assertEquals("no inherited scroll", 30, itemTop())
+
+                send(MotionEvent.ACTION_DOWN, first)
+                send(MotionEvent.ACTION_CANCEL, first)
+                send(MotionEvent.ACTION_UP, first)
+                assertEquals("cancel also retires ordinary presses", "", engine.dispatchActionResult("TEST_HITS"))
+                send(MotionEvent.ACTION_DOWN, first)
+                send(MotionEvent.ACTION_UP, second)
+                assertEquals("a mismatched pointer ID cannot finish a press", "", engine.dispatchActionResult("TEST_HITS"))
+                send(MotionEvent.ACTION_DOWN, first)
+                send(MotionEvent.ACTION_UP, first)
+                assertEquals("single-pointer tap still works", "1", engine.dispatchActionResult("TEST_HITS"))
+                send(MotionEvent.ACTION_DOWN, first)
+                send(MotionEvent.ACTION_MOVE, Triple(7, 20f, -80f))
+                send(MotionEvent.ACTION_UP, first)
+                assertEquals("single-pointer drag still works", -80, itemTop())
+                assertEquals("drag did not tap", "1", engine.dispatchActionResult("TEST_HITS"))
+            }
+        } finally {
+            instrumentation.runOnMainSync {
+                view.engine = null
+                engine.destroy()
+            }
+        }
+    }
+
+    @Test
+    fun transitionBlocksIncomingActionsUntilSettleAndPlainCommitRetiresItsPainter() {
+        val scenario = ActivityScenario.launch(MainActivity::class.java)
+        lateinit var engine: TenunEngine
+        lateinit var view: TenunSurfaceView
+        var engineCreated = false
+        fun transition(durationMs: Int) = command(view, "TEST_TRANSITION", JSONObject().put("durationMs", durationMs))
+        try {
+            scenario.onActivity { activity ->
+                view = TenunSurfaceView(activity)
+                engine = TenunEngine(gestureBundle(versioned = true))
+                engineCreated = true
+                activity.addContentView(view, ViewGroup.LayoutParams(320, 200))
+                view.engine = engine
+            }
+            val surfaceDeadline = SystemClock.uptimeMillis() + 4_000L
+            var surfaceReady: Boolean
+            do {
+                surfaceReady = false
+                instrumentation.runOnMainSync { surfaceReady = view.holder.surface.isValid && view.width == 320 }
+                if (!surfaceReady) SystemClock.sleep(20)
+            } while (!surfaceReady && SystemClock.uptimeMillis() < surfaceDeadline)
+            assertTrue("transition test requires a drawable surface", surfaceReady)
+            instrumentation.runOnMainSync {
+                touch(view, MotionEvent.ACTION_DOWN)
+                transition(1000)
+                view.syncFromEngine(engine) // exact replay must not retire the painter
+                assertTrue(view.isTransitionActiveForTest)
+                touch(view, MotionEvent.ACTION_UP) // press started on outgoing scene
+                touch(view, MotionEvent.ACTION_DOWN)
+                touch(view, MotionEvent.ACTION_UP) // entirely during interpolation
+                val provider = view.accessibilityNodeProvider!!
+                touch(view, MotionEvent.ACTION_DOWN)
+                touch(view, MotionEvent.ACTION_MOVE, y = -80f)
+                touch(view, MotionEvent.ACTION_UP, y = -80f)
+                val bounds = android.graphics.Rect()
+                findNodeByLabel(provider, "Item").second.getBoundsInParent(bounds)
+                assertEquals("the incoming scroll region cannot move yet", 30, bounds.top)
+                val (incoming, _) = findNodeByLabel(provider, "Action")
+                assertFalse(provider.performAction(incoming, AccessibilityNodeInfo.ACTION_CLICK, null))
+                assertFalse(provider.performAction(incoming, AccessibilityNodeInfo.ACTION_LONG_CLICK, null))
+                assertEquals("", engine.dispatchActionResult("TEST_HITS"))
+                touch(view, MotionEvent.ACTION_DOWN) // held through settle
+            }
+            val deadline = SystemClock.uptimeMillis() + 4_000L
+            while (view.isTransitionActiveForTest && SystemClock.uptimeMillis() < deadline) SystemClock.sleep(20)
+            instrumentation.runOnMainSync {
+                assertFalse(view.isTransitionActiveForTest)
+                touch(view, MotionEvent.ACTION_UP)
+                assertEquals("", engine.dispatchActionResult("TEST_HITS"))
+                touch(view, MotionEvent.ACTION_DOWN)
+                touch(view, MotionEvent.ACTION_UP)
+                assertEquals("2", engine.dispatchActionResult("TEST_HITS"))
+
+                touch(view, MotionEvent.ACTION_DOWN)
+                transition(5000)
+                assertTrue(view.isTransitionActiveForTest)
+            }
+            val frameStart = view.transitionFrameCountForTest
+            val frameDeadline = SystemClock.uptimeMillis() + 2_000L
+            while (view.transitionFrameCountForTest == frameStart && SystemClock.uptimeMillis() < frameDeadline) {
+                SystemClock.sleep(20)
+            }
+            assertTrue("the superseded painter was running", view.transitionFrameCountForTest > frameStart)
+            instrumentation.runOnMainSync {
+                command(view, "TEST_REJECT")
+                assertTrue("rejection does not retire accepted animation", view.isTransitionActiveForTest)
+                command(view, "TEST_REPLACE")
+                assertFalse("plain replacement retires the old painter", view.isTransitionActiveForTest)
+                touch(view, MotionEvent.ACTION_UP) // outgoing press released after retirement
+                touch(view, MotionEvent.ACTION_DOWN)
+                touch(view, MotionEvent.ACTION_UP)
+                assertEquals("2,5", engine.dispatchActionResult("TEST_HITS"))
+            }
+            val retiredFrameCount = view.transitionFrameCountForTest
+            SystemClock.sleep(100L)
+            assertEquals("no frames from the retired painter", retiredFrameCount, view.transitionFrameCountForTest)
+        } finally {
+            try {
+                if (engineCreated) instrumentation.runOnMainSync {
+                    view.engine = null
+                    engine.destroy()
+                }
+            } finally {
+                scenario.close()
+            }
+        }
+    }
+
+    @Test
+    fun cachedRemoveCannotActivateTheIdenticalCartRowThatTakesItsPlace() {
+        instrumentation.runOnMainSync {
+            val engine = TenunEngine(cartBundle())
+            val view = TenunSurfaceView(instrumentation.targetContext)
+            try {
+                view.engine = engine
+                val provider = view.accessibilityNodeProvider!!
+                val (lamp, _) = findNodeByLabel(provider, "Remove")
+                val before = view.committedSceneForTest().first!!.semantics!!.nodes.first()
+                command(view, "TEST_REJECT")
+                assertEquals(listOf("lamp", "chair"), view.committedSceneForTest().first!!.ops
+                    .filterIsInstance<DisplayListScene.Op.TextOp>().map { it.text.text })
+                assertTrue(provider.performAction(lamp, AccessibilityNodeInfo.ACTION_CLICK, null))
+                assertEquals("chair", engine.dispatchActionResult("TEST_CART"))
+                assertEquals(before, view.committedSceneForTest().first!!.semantics!!.nodes.single())
+                assertNull(provider.createAccessibilityNodeInfo(lamp))
+                assertFalse(provider.performAction(lamp, AccessibilityNodeInfo.ACTION_CLICK, null))
+                assertFalse(provider.performAction(lamp, AccessibilityNodeInfo.ACTION_LONG_CLICK, null))
+                assertFalse(provider.performAction(lamp, AccessibilityNodeInfo.ACTION_SCROLL_FORWARD, null))
+                assertEquals("chair", engine.dispatchActionResult("TEST_CART"))
+                val (chair, _) = findNodeByLabel(provider, "Remove")
+                // Virtual scroll isn't implemented; even a current handle cannot scroll.
+                assertFalse(provider.performAction(chair, AccessibilityNodeInfo.ACTION_SCROLL_FORWARD, null))
+                assertTrue(provider.performAction(chair, AccessibilityNodeInfo.ACTION_LONG_CLICK, null))
+                assertEquals("chair", engine.dispatchActionResult("TEST_HOLD"))
+                assertTrue(provider.performAction(chair, AccessibilityNodeInfo.ACTION_CLICK, null))
+                assertEquals("", engine.dispatchActionResult("TEST_CART"))
+            } finally {
+                view.engine = null
+                engine.destroy()
+            }
+        }
+    }
+
+    private fun cartBundle(): ByteArray = """
+        (function () {
+          var items=['lamp','chair'], hold='', candidate=0, accepted=0;
+          function commit(version) {
+            candidate++;
+            tenun_commit(JSON.stringify({tenun:'display-list',version:version,sceneGen:candidate,
+              designWidth:320,contentHeight:200,
+              ops:items.map(function(item,i) { return {op:'text',x:10,y:25+30*i,text:item,color:'#FFFFFF'}; }),
+              semantics:{semanticsVersion:1,ownerId:'cart#1',nodes:items.map(function(item,i) {
+                var y=30*i;
+                return {id:'sem@150,'+y+',100,30',role:'button',label:'Remove',bounds:{x:150,y:y,w:100,h:30},
+                  actions:[{name:'press',tapId:2*i},{name:'long-press',tapId:2*i+1}]};
+              })},
+              taps:items.flatMap(function(item,i) { return ['tap','long-press'].map(function(action,j) {
+                return {x:150,y:30*i,w:100,h:30,action:action,payload:{id:2*i+j}};
+              }); })}));
+          }
+          globalThis.__tenun_dispatch_action=function(action,payloadJson) {
+            var p=JSON.parse(payloadJson || '{}');
+            if (action==='__TENUN_SCENE_RESULT') {
+              if (p.sceneGen!==candidate) return JSON.stringify({applied:false});
+              if (p.status==='accepted') accepted=candidate;
+              return JSON.stringify({applied:true});
+            }
+            if (action==='TEST_CART') return items.join(',');
+            if (action==='TEST_HOLD') return hold;
+            if (action==='TEST_REJECT') commit(999);
+            else {
+              var i=Math.floor(p.id/2);
+              if (p.sceneGen!==accepted || !items[i]) throw new Error('invalid target');
+              if (action==='tap') { items.splice(i,1); commit(1); }
+              else if (action==='long-press') hold=items[i];
+              else throw new Error('unknown action');
+            }
+            return '{}';
+          };
+          commit(1);
+        })();
+    """.trimIndent().toByteArray(Charsets.UTF_8)
+
+    private fun gestureBundle(versioned: Boolean): ByteArray = """
+        (function () {
+          var generation=1, accepted=1, hits=[];
+          function commit(version, durationMs) {
+            var scene={tenun:'display-list',version:version,designWidth:320,contentHeight:800,
+              ops:[{op:'scroll-region',id:'list',x:0,y:20,w:320,h:100,contentHeight:500,ops:[
+                {op:'text',x:10,y:20,text:'Action '+generation,color:'#FFFFFF'}]}],
+              semantics:{semanticsVersion:1,ownerId:'route#1',nodes:[{id:'item',role:'text',label:'Item',hint:'Item',scroll:'list',
+                bounds:{x:10,y:10,w:280,h:64}},{id:'action',role:'button',label:'Action',
+                scroll:'list',bounds:{x:10,y:0,w:140,h:64},
+                actions:[{name:'press',tapId:0},{name:'long-press',tapId:1}]}]},
+              taps:[{x:10,y:0,w:140,h:64,scroll:'list',action:'tap',payload:{id:0}},
+                {x:10,y:0,w:140,h:64,scroll:'list',action:'long-press',payload:{id:1}},
+                {x:150,y:0,w:140,h:64,scroll:'list',action:'tap',payload:{id:2}}]};
+            if ($versioned) scene.sceneGen=generation;
+            if (durationMs) scene.transition={kind:'slide',direction:'forward',durationMs:durationMs};
+            tenun_commit(JSON.stringify(scene));
+          }
+          globalThis.__tenun_dispatch_action=function(action,payloadJson) {
+            var p=JSON.parse(payloadJson || '{}');
+            if (action==='__TENUN_SCENE_RESULT') {
+              if (p.sceneGen!==generation) return JSON.stringify({applied:false});
+              if (p.status==='accepted') accepted=generation;
+              return JSON.stringify({applied:true});
+            }
+            if (action==='TEST_HITS') return hits.join(',');
+            if (action==='TEST_REPLACE' || action==='TEST_REJECT' || action==='TEST_TRANSITION') {
+              generation++;
+              if (!$versioned && action!=='TEST_REJECT') accepted=generation;
+              commit(action==='TEST_REJECT' ? 999 : 1, action==='TEST_TRANSITION' ? p.durationMs : null);
+            } else if (action==='tap' || action==='long-press') {
+              if ($versioned && p.sceneGen!==accepted) throw new Error('wrong scene generation');
+              hits.push(action==='long-press' ? 'hold:'+accepted : p.id===2 ? 'other' : accepted);
+            } else throw new Error('unknown action');
+            return '{}';
+          };
+          commit(1);
+        })();
+    """.trimIndent().toByteArray(Charsets.UTF_8)
+
+    @Test
+    fun windowBlurAcknowledgesItsSceneBeforeNextTapWithoutReopeningEditor() {
+        instrumentation.runOnMainSync {
+            val engine = TenunEngine(generationBundle(initialVersion = 1))
+            val view = TenunSurfaceView(instrumentation.targetContext)
+            try {
+                view.engine = engine
+                val oldConnection = connection(view)
+                view.onWindowFocusChanged(false)
+                assertFalse(oldConnection.commitText("stale", 1))
+                assertNull(view.onCreateInputConnection(EditorInfo()))
+                assertEquals(2L, view.committedSceneForTest().first!!.sceneGen!!)
+                assertFalse(descriptor(view).focused)
+                assertEquals(2, generationStats(engine).getInt("accepted"))
+                assertEquals(1, generationStats(engine).getInt("blurs"))
+                view.onWindowFocusChanged(true)
+                touch(view, MotionEvent.ACTION_DOWN)
+                touch(view, MotionEvent.ACTION_UP)
+                assertEquals(1, generationStats(engine).getInt("taps"))
+            } finally {
+                view.engine = null
+                engine.destroy()
+            }
+        }
+    }
+
+    @Test
+    fun malformedLegacyCandidateDoesNotRetireAnAcceptedTransition() {
+        instrumentation.runOnMainSync {
+            val engine = TenunEngine(gestureBundle(versioned = true))
+            val view = TenunSurfaceView(instrumentation.targetContext)
+            try {
+                view.engine = engine
+                command(view, "TEST_TRANSITION", JSONObject().put("durationMs", 5000))
+                val accepted = view.committedSceneForTest().first!!
+                assertTrue(view.isTransitionActiveForTest)
+                assertFalse(view.syncFromScene("""{"root":{"children":[{"type":"button","text":"Not applied"},null]}}"""))
+                assertSame(accepted, view.committedSceneForTest().first)
+                assertTrue(view.isTransitionActiveForTest)
+                assertTrue(view.syncFromScene("""{"root":{"children":[]}}"""))
+                assertNull(view.committedSceneForTest().first)
+                assertFalse(view.isTransitionActiveForTest)
+            } finally {
+                view.engine = null
+                engine.destroy()
+            }
+        }
+    }
+
+    private fun generationStats(engine: TenunEngine): JSONObject =
+        JSONObject(engine.dispatchActionResult("TEST_STATS", "{}")!!)
+
+    private fun generationBundle(initialVersion: Int): ByteArray = """
+        (function () {
+          var generation=1, accepted=0, rejections=0, taps=0, blurs=0, focused=true;
+          function commit(version) {
+            tenun_commit(JSON.stringify({tenun:'display-list',version:version,sceneGen:generation,
+              designWidth:320,contentHeight:480,background:'#101014',
+              ops:[{op:'text-input',id:'title',x:10,y:20,w:280,h:64,text:'A',
+                selection:{base:1,extent:1},composing:null,focused:focused,sessionId:focused?1:0,
+                revision:0,keyboardType:'text',returnAction:'done',readOnly:false,label:'Title'}],
+              taps:[{x:10,y:20,w:280,h:64,action:'tap',payload:{id:0}}]}));
+          }
+          globalThis.__tenun_dispatch_action=function(action,payloadJson) {
+            var p=JSON.parse(payloadJson || '{}');
+            if (action==='__TENUN_SCENE_RESULT') {
+              var applied=p.sceneGen===generation && p.sceneGen!==accepted;
+              if (applied && p.status==='accepted') accepted=p.sceneGen;
+              if (applied && p.status==='rejected') rejections++;
+              return JSON.stringify({applied:applied});
+            }
+            if (action==='TEST_STATS') return JSON.stringify({accepted:accepted,taps:taps,blurs:blurs,rejections:rejections});
+            if (action==='tap') {
+              // Count every invocation to expose cross-engine dispatch even if rejected.
+              taps++;
+              if (p.id!==0 || p.sceneGen!==accepted) throw new Error('wrong tap owner');
+            } else if (action==='TEXT_BLUR') {
+              if (!focused || p.sceneGen!==accepted || p.id!=='title' || p.sessionId!==1 || p.baseRevision!==0)
+                throw new Error('wrong blur owner');
+              blurs++; focused=false; generation++; commit(1);
+            } else if (action==='TEST_RECOVER') {
+              generation++; commit(1);
+            } else throw new Error('unknown action');
+            return '{}';
+          };
+          commit($initialVersion);
+        })();
+    """.trimIndent().toByteArray(Charsets.UTF_8)
+
+    @Test
     fun focusedInputInsideAScrollRegionGetsAWorkingEditorSession() {
         instrumentation.runOnMainSync {
             val engine = TenunEngine(NESTED_BUNDLE.toByteArray(Charsets.UTF_8))
@@ -365,6 +1004,23 @@ class DisplayListTextInputTest {
             .ops.filterIsInstance<DisplayListScene.Op.TextInputOp>().single().input
 
     companion object {
+        private val LEGACY_BUNDLE = """
+            (function () {
+              var value = '';
+              function commit() {
+                tenun_commit(JSON.stringify({root:{children:[{type:'input',field:'title',value:value}]}}));
+              }
+              globalThis.__tenun_dispatch_action = function (action, payloadJson) {
+                if (action === 'TEST_VALUE') return value;
+                if (action !== 'SET_FIELD') throw new Error('unknown action');
+                value = JSON.parse(payloadJson).value;
+                commit();
+                return '{}';
+              };
+              commit();
+            })();
+        """.trimIndent()
+
         private val NESTED_BUNDLE = """
             (function () {
               var input = {op:'text-input', id:'title', x:10, y:20, w:280, h:64,
@@ -456,7 +1112,7 @@ class DisplayListTextInputTest {
                   designWidth:320, contentHeight:480, background:'#101014',
                   ops:[input],
                   taps:[{x:10,y:20,w:280,h:64,action:'tap',payload:{id:0}}],
-                  semantics:{semanticsVersion:1, nodes:[
+                  semantics:{semanticsVersion:1,ownerId:'editor#1',nodes:[
                     {id:'title', role:'textfield', label:'Title', value:input.text,
                      state:{focused:input.focused, readOnly:input.readOnly},
                      bounds:{x:10,y:20,w:280,h:64},

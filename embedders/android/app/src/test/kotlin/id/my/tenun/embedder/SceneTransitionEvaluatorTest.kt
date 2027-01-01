@@ -79,10 +79,12 @@ class SceneTransitionEvaluatorTest {
             "contentHeight":480,"background":"#101014","ops":[],"taps":[]${transition?.let { ",\"transition\":$it" } ?: ""}}"""
 
         assertNull(DisplayListScene.parse(scene(null))!!.transition)
+        assertNull(DisplayListScene.parse(scene("null"))!!.transition)
         val parsed = DisplayListScene.parse(scene("""{"kind":"slide","direction":"backward","durationMs":400}"""))!!
         assertEquals(SceneTransition("slide", 400, "backward"), parsed.transition)
 
         for (bad in listOf(
+            "[]", "false", "\"fade\"",
             """{"kind":"zoom","direction":"forward","durationMs":200}""",
             """{"kind":"fade","direction":"sideways","durationMs":200}""",
             """{"kind":"fade","direction":"forward","durationMs":-1}""",
