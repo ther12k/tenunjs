@@ -329,11 +329,17 @@ data class DisplayListScene(
         if (!fill.isEditorBox(field, radius) || fill.stroked ||
             !outline.isEditorBox(field, radius) || !outline.stroked
         ) return
+        // The resting outline has an independent palette role: neither the
+        // fill nor the foreground can vouch for it. Without stable declared
+        // roles, leave the whole run exact rather than dropping a border cue.
+        val outlineColors = field.outlineColors ?: return
+        val outlineColor = if (field.focused) outlineColors.focused else outlineColors.resting
         val focusWidth = if (field.focused) 2f else 1f
-        if (outline.strokeWidth != focusWidth) return
-        // Without a value/placeholder op, the wire has no foreground witness.
-        val labelColor = if (field.focused) outline.color else value?.color
-        if (label != null && labelColor != null && label.color != labelColor) return
+        if (outline.strokeWidth != focusWidth || outline.color != outlineColor) return
+        // Empty or fully clipped value/placeholder paint cannot witness an
+        // unfocused label's foreground. Leave that run exact, too.
+        val labelColor = if (field.focused) outlineColor else value?.color
+        if (label != null && label.color != labelColor) return
         if (caret != null) {
             val x = (textX + (extent - offset).coerceIn(0.0, innerWidth)).toFloat()
             if (!field.matchesAnchor(caret.fixed, caret.anchor, caret.anchorSize) ||
@@ -344,8 +350,7 @@ data class DisplayListScene(
             ) return
             removeAt(lastIndex)
         }
-        // Keep the fill exact. The unfocused outline has its own palette
-        // role; only the focused outline must share the caret/label color.
+        // The fill and value paint are not focus-dependent; keep them exact.
         this[index] = Op.RectOp(outline.copy(color = "", strokeWidth = 0f))
         if (label != null) this[labelIndex] = Op.TextOp(label.copy(color = ""))
     }

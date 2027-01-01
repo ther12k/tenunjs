@@ -279,19 +279,21 @@ class SceneAccessibilityBridgeTest {
         val field = node("title", role = "textfield", pressTapId = 0).copy(
             x = 10f, y = 30f, w = 100f, h = 40f, pressIsFocus = true
         )
+        val focusColor = "#4455cc"
         val input = TextInputDescriptor(field.id, 10.0, 30.0, 100.0, 40.0, "",
-            TextInputSelection(0, 0), null, false, 0, 0, "text", "done", false, "Title")
+            TextInputSelection(0, 0), null, false, 0, 0, "text", "done", false, "Title",
+            placeholder = "Go", outlineColors = TextInputDescriptor.OutlineColors("#222222", focusColor))
         val fill = DisplayListScene.Rect(10f, 30f, 100f, 40f, 8f, "#ffffff", false, 3f, null, 0f)
         val outline = fill.copy(stroked = true, strokeWidth = 1f, color = "#222222")
         val label = DisplayListScene.Text(22f, 47f, "Title", 12f, 500, "#222222",
             clip = DisplayListScene.Clip(22f, 32f, 76f, 36f))
-        val focusColor = "#4455cc"
+        val value = DisplayListScene.Op.TextOp(label.copy(y = 58.8f, text = "Go", size = 40f / 3f, weight = 400))
         val caret = DisplayListScene.Op.LineOp(22f, 45.466667f, 22f, 60.8f, focusColor, 1f)
         val beforePaint = listOf(DisplayListScene.Op.RectOp(fill), DisplayListScene.Op.RectOp(outline),
-            DisplayListScene.Op.TextOp(label), DisplayListScene.Op.TextInputOp(input))
+            DisplayListScene.Op.TextOp(label), value, DisplayListScene.Op.TextInputOp(input))
         val afterPaint = listOf(DisplayListScene.Op.RectOp(fill),
             DisplayListScene.Op.RectOp(outline.copy(color = focusColor, strokeWidth = 2f)),
-            DisplayListScene.Op.TextOp(label.copy(color = focusColor)), caret,
+            DisplayListScene.Op.TextOp(label.copy(color = focusColor)), value, caret,
             DisplayListScene.Op.TextInputOp(input.copy(focused = true, sessionId = 1)))
         val before = DisplayListScene(320f, 480f, "#101014", beforePaint, emptyList(),
             semantics = SceneSemantics(listOf(field)))
@@ -343,7 +345,8 @@ class SceneAccessibilityBridgeTest {
             x = 10f, y = 30f, w = 52f, h = 60f, pressIsFocus = true
         )
         val input = TextInputDescriptor(field.id, 10.0, 30.0, 52.0, 60.0, "",
-            TextInputSelection(0, 0), null, false, 0, 0, "text", "done", false, "A😀BC", placeholder = "Go")
+            TextInputSelection(0, 0), null, false, 0, 0, "text", "done", false, "A😀BC", placeholder = "Go",
+            outlineColors = TextInputDescriptor.OutlineColors("#80859a", "#4059b8"))
         val fill = DisplayListScene.Rect(10f, 30f, 52f, 60f, 8f, "#ffffff", false, 3f, null, 0f)
         val outline = fill.copy(stroked = true, strokeWidth = 1f, color = "#80859a")
         val foreground = "#1b243b"
@@ -391,7 +394,10 @@ class SceneAccessibilityBridgeTest {
             inputText: String = "Go",
             placeholder: String? = null,
             selection: Int = inputText.length,
-            width: Double = 57.6
+            width: Double = 57.6,
+            restingColor: String? = "#80859a",
+            outlineColor: String = if (focused) "#4059b8" else "#80859a",
+            caretColor: String = "#4059b8"
         ): DisplayListScene {
             val innerWidth = width - 24
             val clip = """"clip":{"x":22,"y":32,"w":$innerWidth,"h":56}"""
@@ -400,14 +406,15 @@ class SceneAccessibilityBridgeTest {
                 {"tenun":"display-list","ops":[
                   {"op":"rect","x":10,"y":30,"w":$width,"h":60,"r":8,"color":"#ffffff"},
                   {"op":"outline","x":10,"y":30,"w":$width,"h":60,"r":8,"width":${if (focused) 2 else 1},
-                   "color":"${if (focused) "#4059b8" else "#80859a"}"},
+                   "color":"$outlineColor"},
                   {"op":"text","x":22,"y":47,"size":12,"weight":500,"text":"$labelText","color":"$labelColor",$clip},
                   ${if (valueText == null) "" else """{"op":"text","x":$valueX,"y":73.2,"size":17,"weight":400,
                     "text":"$valueText","color":"$valueColor",$clip},"""}
                   ${if (!focused) "" else """{"op":"line","x1":$caretX,"x2":$caretX,"y1":56.2,"y2":75.2,
-                    "width":1,"color":"#4059b8"},"""}
+                    "width":1,"color":"$caretColor"},"""}
                   {"op":"text-input","id":"title","x":10,"y":30,"w":$width,"h":60,"text":"$inputText",
                    ${if (placeholder == null) "" else """"placeholder":"$placeholder","""}
+                   ${if (restingColor == null) "" else """"outlineColors":{"resting":"$restingColor","focused":"#4059b8"},"""}
                    "selection":{"base":$selection,"extent":$selection},"composing":null,"focused":$focused,
                    "sessionId":${if (focused) 1 else 0},"revision":0,"keyboardType":"text","returnAction":"done",
                    "readOnly":false,"label":"Title"}
@@ -446,9 +453,24 @@ class SceneAccessibilityBridgeTest {
         assertFalse("a visible declared placeholder cannot be omitted",
             continues(scene(false, inputText = "", placeholder = "Go", valueText = null),
                 scene(true, inputText = "", placeholder = "Go", valueText = null)))
-        assertTrue("an emoji wider than the available window legitimately emits no value op",
+        assertFalse("a labeled empty field without a foreground witness must be reacquired",
+            continues(scene(false, inputText = "", valueText = null, labelColor = "#ff0000"),
+                scene(true, inputText = "", valueText = null)))
+        assertFalse("a fully clipped placeholder does not vouch for the label",
+            continues(scene(false, width = 40.0, inputText = "", placeholder = "😀", labelText = "Ti",
+                valueText = null, labelColor = "#ff0000"),
+                scene(true, width = 40.0, inputText = "", placeholder = "😀", labelText = "Ti", valueText = null)))
+        assertFalse("a fully clipped nonempty value does not vouch for the label either",
             continues(scene(false, width = 40.0, inputText = "😀", selection = 0, labelText = "Ti", valueText = null),
                 scene(true, width = 40.0, inputText = "😀", selection = 0, labelText = "Ti", valueText = null)))
+        assertFalse("a resting outline with no witness must stay exact",
+            continues(scene(false, restingColor = null), scene(true, restingColor = null)))
+        assertFalse("a resting outline does not match the declared role",
+            continues(scene(false, outlineColor = "#ff0000"), scene(true)))
+        assertFalse("focus must not change the declared palette to account for a replaced cue",
+            continues(scene(false, restingColor = "#ff0000", outlineColor = "#ff0000"), scene(true)))
+        assertFalse("agreeing focused outline/caret/label still need the declared focus role",
+            continues(scene(false), scene(true, outlineColor = "#00ff00", labelColor = "#00ff00", caretColor = "#00ff00")))
     }
 
     @Test

@@ -1680,9 +1680,10 @@ function placeTextField(ctx: InternalContext, rawProps: unknown, x: number, y: n
     throw new TextInputError("DUPLICATE_TEXT_FIELD", `TextField id "${props.id}" appears more than once in a screen`);
   }
   ctx.textFieldIds.add(props.id);
-  const descriptor = textInputDescriptor(props, { x, y, w, h }, ctx.textInput?.active);
-  ctx.textFields.push({ props, descriptor });
   const C = ctx.palette;
+  const outlineColors = { resting: C.outline, focused: C.primary };
+  const descriptor = textInputDescriptor(props, { x, y, w, h }, ctx.textInput?.active, outlineColors);
+  ctx.textFields.push({ props, descriptor });
   // Legacy roles have dark defaults. This ordinary field follows the active
   // theme's paired surface/text values without changing global role semantics.
   const surface = ctx.theme.colors?.surfaceRaised ?? ctx.theme.colors?.surface ?? C.surfaceContainer;
@@ -1697,7 +1698,7 @@ function placeTextField(ctx: InternalContext, rawProps: unknown, x: number, y: n
   const radius = Math.min(8, w / 2, h / 2);
   ctx.ops.push({ op: "rect", x, y, w, h, r: radius, color: surface });
   ctx.ops.push({ op: "outline", x, y, w, h, r: radius,
-    color: descriptor.focused ? C.primary : C.outline, width: descriptor.focused ? 2 : 1 });
+    color: descriptor.focused ? outlineColors.focused : outlineColors.resting, width: descriptor.focused ? 2 : 1 });
   if (props.label && innerWidth > 0 && h > 0) {
     const labelSize = Math.min(12, size);
     ctx.ops.push({ op: "text", x: x + inset, y: y + Math.min(h, 17),

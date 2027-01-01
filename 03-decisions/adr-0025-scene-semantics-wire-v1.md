@@ -62,11 +62,15 @@ against it.
    ordered paint unchanged except for the outline, label color, and caret
    in the contiguous TextField paint run ending at its descriptor. The label
    and value must match their emitted windows at wire precision, including
-   whether value paint is expected at all. An unfocused label must share the
-   foreground of verified value or placeholder paint. New descriptors may
-   carry an optional `placeholder` string; a legacy descriptor that omits it
-   cannot vouch for placeholder paint. Other paint stays significant, even
-   at the same bounds. The response must also
+   whether value paint is expected at all. An unfocused label can only change
+   color if visible, verified value or placeholder paint witnesses its
+   foreground. Empty or fully clipped paint cannot witness it. The optional
+   `placeholder` string identifies placeholder paint; the optional
+   `outlineColors` pair declares the resting and focused palette roles and
+   must stay unchanged across focus. Without these witnesses, the host
+   compares paint exactly. The focused caret and label must match the focused
+   outline role. Fill and other paint stay significant, even at the same
+   bounds. The response must also
    make the expected semantic focus changes and adopt a fresh matching editor
    session. If focus changes visible value paint (e.g. horizontal caret reveal),
    the service must reacquire the focused field. Apps must not use `focus` to

@@ -121,6 +121,7 @@ type NonColorField = "op" | "x" | "y" | "w" | "h" | "r" | "shadow" |
   "x1" | "y1" | "x2" | "y2" | "fixed" | "anchor" | "anchorSize" |
   "id" | "selection" | "composing" | "focused" | "sessionId" | "revision" |
   "keyboardType" | "returnAction" | "readOnly" | "label" | "placeholder" | "clip" |
+  "outlineColors" | // Already-resolved palette literals on the nonpainting editor descriptor.
   "contentHeight" | "ops";
 type AllKeys<T> = T extends unknown ? keyof T : never;
 type AssertNever<T extends never> = T;

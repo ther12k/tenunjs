@@ -57,6 +57,8 @@ class TextInputSessionTest {
             { it.put("id", "\t \uFEFF") }, { it.put("op", "text") },
             { it.put("text", 123) }, { it.put("focused", "true") },
             { it.put("placeholder", 123) }, { it.put("placeholder", JSONObject.NULL) },
+            { it.put("outlineColors", JSONObject.NULL) }, { it.put("outlineColors", JSONObject()) },
+            { it.put("outlineColors", JSONObject().put("resting", "#80859a").put("focused", 123)) },
             { it.put("text", "line\nbreak") }, { it.put("text", "line\rbreak") },
             { it.put("readOnly", true) }, { it.put("keyboardType", "password") },
             { it.put("returnAction", "send") }, { it.put("w", -1) },

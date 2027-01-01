@@ -29,7 +29,7 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class EngineAccessibilitySetTextTest {
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
-    private enum class ValuePaint { NORMAL, SUBSTITUTED, OMITTED }
+    private enum class ValuePaint { NORMAL, SUBSTITUTED, OMITTED, EMPTY, CLIPPED_PLACEHOLDER, VISIBLE_PLACEHOLDER }
 
     private fun bundle(
         hasOwner: Boolean = true,
@@ -38,7 +38,8 @@ class EngineAccessibilitySetTextTest {
         moveViewportOnFocus: Boolean = false,
         changeRecordOutlineOnFocus: Boolean = false,
         replaceLabelCueOnFocus: Boolean = false,
-        valuePaint: ValuePaint = ValuePaint.NORMAL
+        valuePaint: ValuePaint = ValuePaint.NORMAL,
+        replaceOutlineCueOnFocus: Boolean = false
     ): ByteArray = """
         (function () {
           var nextSession = 1, routeEpoch = 1, generation = 0, accepted = 0, editCount = 0;
@@ -46,7 +47,13 @@ class EngineAccessibilitySetTextTest {
             text:'', selection:{base:0,extent:0}, composing:null,
             focused:false, sessionId:0, revision:0, keyboardType:'text',
             returnAction:'done', readOnly:false, label:'Title'};
-          if ($replaceLabelCueOnFocus) {
+          var valuePaint = '${valuePaint.name}';
+          if (valuePaint === 'CLIPPED_PLACEHOLDER') {
+            input.w = 40;
+            input.placeholder = '😀'; // 19.04 units, with only 16 available.
+          } else if (valuePaint === 'VISIBLE_PLACEHOLDER') {
+            input.placeholder = 'Plan';
+          } else if (($replaceLabelCueOnFocus || $replaceOutlineCueOnFocus) && valuePaint !== 'EMPTY') {
             input.text = 'Same';
             input.selection = {base:4, extent:4};
           }
@@ -58,11 +65,11 @@ class EngineAccessibilitySetTextTest {
             var scene={tenun:'display-list', version:1,
               designWidth:320, contentHeight:480, background:'#101014',
               ops:[input, notes],
-              taps:[{x:10,y:20,w:280,h:64,action:'tap',payload:{id:0}}],
+              taps:[{x:10,y:20,w:input.w,h:64,action:'tap',payload:{id:0}}],
               semantics:{semanticsVersion:1, nodes:[
                 {id:'title', role:'textfield', label:'Title', value:input.text,
                  state:{focused:input.focused, readOnly:input.readOnly},
-                 bounds:{x:10,y:20,w:280,h:64},
+                 bounds:{x:10,y:20,w:input.w,h:64},
                  actions:[{name:$declaresFocus ? 'focus' : 'press', tapId:0}]},
                 {id:'notes', role:'textfield', label:'Notes', value:notes.text,
                  state:{focused:false, readOnly:true},
@@ -74,24 +81,25 @@ class EngineAccessibilitySetTextTest {
                   {op:'text', x:10, y:16, text:input.focused ? 'Record B' : 'Record A'}, input]}, notes];
               scene.taps[0].scroll = scene.semantics.nodes[0].scroll = 'record';
             }
-            if ($changeRecordOutlineOnFocus || $replaceLabelCueOnFocus) {
+            if ($changeRecordOutlineOnFocus || $replaceLabelCueOnFocus || $replaceOutlineCueOnFocus || valuePaint === 'VISIBLE_PLACEHOLDER') {
               var focusColor = '#4455cc', foreground = '#222222';
-              var clip = {x:22,y:22,w:256,h:60};
+              var clip = {x:22,y:22,w:input.w-24,h:60};
+              input.outlineColors = {resting:'#80859a', focused:focusColor};
               scene.ops = [
-                {op:'rect', x:10, y:20, w:280, h:64, r:8, color:'#ffffff'},
-                {op:'outline', x:10, y:20, w:280, h:64, r:8, width:input.focused ? 2 : 1,
-                  color:input.focused ? focusColor : '#80859a'},
-                {op:'text', x:22, y:37, size:12, text:'Title', weight:500,
+                {op:'rect', x:10, y:20, w:input.w, h:64, r:8, color:'#ffffff'},
+                {op:'outline', x:10, y:20, w:input.w, h:64, r:8, width:input.focused ? 2 : 1,
+                  color:input.focused ? focusColor : ($replaceOutlineCueOnFocus ? '#ff0000' : input.outlineColors.resting)},
+                {op:'text', x:22, y:37, size:12, text:input.w === 40 ? 'Ti' : 'Title', weight:500,
                   color:input.focused ? focusColor : ($replaceLabelCueOnFocus ? '#ff0000' : foreground), clip:clip}
               ];
               if ($changeRecordOutlineOnFocus) scene.ops.unshift(
-                {op:'outline', x:10, y:20, w:280, h:64, r:0, width:1, color:input.focused ? '#00ff00' : '#ff0000'});
-              var valuePaint = '${valuePaint.name}';
-              if (input.text && valuePaint !== 'OMITTED') scene.ops.push(
+                {op:'outline', x:10, y:20, w:input.w, h:64, r:0, width:1, color:input.focused ? '#00ff00' : '#ff0000'});
+              var shown = input.text || (valuePaint === 'VISIBLE_PLACEHOLDER' ? input.placeholder : '');
+              if (shown && valuePaint !== 'OMITTED') scene.ops.push(
                 {op:'text', x:22, y:66.08, size:17, weight:400, clip:clip,
-                  text:valuePaint === 'SUBSTITUTED' ? 'Caption' : input.text,
+                  text:valuePaint === 'SUBSTITUTED' ? 'Caption' : shown,
                   color:valuePaint === 'SUBSTITUTED' ? '#ff0000' : foreground});
-              var caretX = 22 + input.selection.extent * 17 * 0.56;
+              var caretX = 22 + Math.min(clip.w, input.selection.extent * 17 * 0.56);
               if (input.focused) scene.ops.push(
                 {op:'line', x1:caretX, x2:caretX, y1:49.08, y2:68.08, width:1, color:focusColor});
               scene.ops.push(input, notes);
@@ -380,6 +388,84 @@ class EngineAccessibilitySetTextTest {
                     view.engine = null
                     engine.destroy()
                 }
+            }
+        }
+    }
+
+    @Test
+    fun ownerlessSetTextRequiresReacquisitionWhenLabelHasNoForegroundWitness() {
+        instrumentation.runOnMainSync {
+            for (paint in listOf(ValuePaint.EMPTY, ValuePaint.CLIPPED_PLACEHOLDER)) {
+                val engine = TenunEngine(bundle(hasOwner = false, replaceLabelCueOnFocus = true, valuePaint = paint))
+                val view = TenunSurfaceView(instrumentation.targetContext)
+                try {
+                    view.layout(0, 0, 320, 480)
+                    view.engine = engine
+                    val provider = view.accessibilityNodeProvider!!
+                    fun labelPaint() = view.committedSceneForTest().first!!.ops
+                        .filterIsInstance<DisplayListScene.Op.TextOp>().single().text
+                    val (old, info) = findNodeByLabel(provider, "Title")
+                    assertTrue(info.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT })
+                    val label = labelPaint()
+                    assertEquals("#ff0000", label.color)
+                    assertEquals(if (paint == ValuePaint.EMPTY) null else "😀", descriptorOf(view, "title").placeholder)
+                    assertFalse("$paint has no foreground witness",
+                        provider.performAction(old, AccessibilityNodeInfo.ACTION_SET_TEXT, setTextArguments("wrong record")))
+                    assertTrue("the focus tap committed", descriptorOf(view, "title").focused)
+                    assertEquals(label.copy(color = "#4455cc"), labelPaint())
+                    assertEquals("", descriptorOf(view, "title").text)
+                    assertEquals("$paint must not dispatch TEXT_EDIT", "0", engine.dispatchActionResult("TEST_EDIT_COUNT"))
+                    assertNull(provider.createAccessibilityNodeInfo(old))
+                    val (fresh, _) = findNodeByLabel(provider, "Title")
+                    assertTrue(provider.performAction(fresh, AccessibilityNodeInfo.ACTION_SET_TEXT, setTextArguments("safe edit")))
+                    assertEquals("safe edit", descriptorOf(view, "title").text)
+                    assertEquals("1", engine.dispatchActionResult("TEST_EDIT_COUNT"))
+                } finally {
+                    view.engine = null
+                    engine.destroy()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun ownerlessSetTextAcceptsVerifiedVisiblePlaceholder() {
+        instrumentation.runOnMainSync {
+            val engine = TenunEngine(bundle(hasOwner = false, valuePaint = ValuePaint.VISIBLE_PLACEHOLDER))
+            val view = TenunSurfaceView(instrumentation.targetContext)
+            try {
+                view.layout(0, 0, 320, 480)
+                view.engine = engine
+                val provider = view.accessibilityNodeProvider!!
+                val (old, _) = findNodeByLabel(provider, "Title")
+                assertTrue(provider.performAction(old, AccessibilityNodeInfo.ACTION_SET_TEXT, setTextArguments("First plan")))
+                assertEquals("First plan", descriptorOf(view, "title").text)
+                assertEquals("1", engine.dispatchActionResult("TEST_EDIT_COUNT"))
+                assertNull(provider.createAccessibilityNodeInfo(old))
+            } finally {
+                view.engine = null
+                engine.destroy()
+            }
+        }
+    }
+
+    @Test
+    fun ownerlessSetTextDoesNotEditAfterFocusReplacesAnInRunOutlineCue() {
+        instrumentation.runOnMainSync {
+            val engine = TenunEngine(bundle(hasOwner = false, replaceOutlineCueOnFocus = true))
+            val view = TenunSurfaceView(instrumentation.targetContext)
+            try {
+                view.layout(0, 0, 320, 480)
+                view.engine = engine
+                val provider = view.accessibilityNodeProvider!!
+                val (old, _) = findNodeByLabel(provider, "Title")
+                assertFalse(provider.performAction(old, AccessibilityNodeInfo.ACTION_SET_TEXT, setTextArguments("wrong record")))
+                assertTrue(descriptorOf(view, "title").focused)
+                assertEquals("Same", descriptorOf(view, "title").text)
+                assertEquals("0", engine.dispatchActionResult("TEST_EDIT_COUNT"))
+            } finally {
+                view.engine = null
+                engine.destroy()
             }
         }
     }

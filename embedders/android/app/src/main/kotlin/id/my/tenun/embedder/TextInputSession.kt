@@ -76,8 +76,11 @@ data class TextInputDescriptor(
     val fixed: Boolean = false,
     val anchor: String? = null,
     val anchorSize: Float? = null,
-    val placeholder: String? = null
+    val placeholder: String? = null,
+    val outlineColors: OutlineColors? = null
 ) {
+    data class OutlineColors(val resting: String, val focused: String)
+
     fun value(): TextInputValue = TextInputValue(text, selection, composing)
 
     /** Only an exact acknowledgement can retain the IME's local composing state. */
@@ -150,12 +153,20 @@ data class TextInputDescriptor(
             val fixed = if (json.has("fixed")) boolean("fixed") else false
             val anchor = if (json.has("anchor")) string("anchor") else null
             if (anchor != null && anchor != "bottom" && anchor != "center") invalid("unsupported anchor")
+            val outlineColors = if (json.has("outlineColors")) {
+                val colors = json.opt("outlineColors") as? JSONObject ?: invalid("outlineColors must be an object")
+                OutlineColors(
+                    colors.opt("resting") as? String ?: invalid("outlineColors.resting must be a string"),
+                    colors.opt("focused") as? String ?: invalid("outlineColors.focused must be a string")
+                )
+            } else null
             return TextInputDescriptor(
                 id, finite("x"), finite("y"), finite("w", true), finite("h", true),
                 text, selection, composing, focused, sessionId, revision, keyboardType,
                 returnAction, readOnly, string("label"), fixed, anchor,
                 if (json.has("anchorSize")) finite("anchorSize", true).toFloat() else null,
-                if (json.has("placeholder")) string("placeholder") else null
+                if (json.has("placeholder")) string("placeholder") else null,
+                outlineColors
             )
         }
     }
