@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { defineScreen } from "@tenunjs/core";
 import { jsx } from "@tenunjs/jsx-runtime";
 import {
-  ApplicationRuntime, Button, Column, Text, ThemeScopeBox,
+  ApplicationRuntime, Button, Column, Text, ThemeScopeBox, Wrap,
   currentWidgetContext, defineTheme, layoutScreen,
   type DisplayListScene, type WidgetContext, type WidgetNode,
 } from "../src/index";
@@ -111,6 +111,22 @@ describe("Inherited widget context and environment (TN-068)", () => {
 
     expect(siblingContext!.locale).toBe("en-US"); // unaffected by scopes
     expect(siblingContext!.textScale).toBe(1.0);
+  });
+
+  test("a reused widget resolves separately inside and outside a theme scope", () => {
+    const locales: string[] = [];
+    function FrenchOnly(): WidgetNode | null {
+      const { locale } = currentWidgetContext();
+      locales.push(locale);
+      return locale === "fr-FR" ? Text({ children: "français" }) : null;
+    }
+
+    const shared = jsx(FrenchOnly, {});
+    const { scene } = layoutScreen(theme, Wrap({
+      children: [ThemeScopeBox({ locale: "fr-FR", children: shared }), shared],
+    }), viewport);
+    expect(scene.ops.filter((op) => op.op === "text").map((op) => op.text)).toEqual(["français"]);
+    expect(locales.sort()).toEqual(["en-US", "fr-FR"]);
   });
 
   test("textScale scales typography size, line height, and layout boxes", () => {
