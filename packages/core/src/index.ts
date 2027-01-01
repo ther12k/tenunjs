@@ -71,16 +71,18 @@ export function defineController<
   });
 }
 
-// Omission sends undefined; the default unknown input still accepts both forms.
-type SimpleActionDispatcher<I> = undefined extends I ? (input?: I) => void : (input: I) => void;
+// Omission sends undefined; optional and default unknown inputs accept both
+// forms, required inputs cannot be omitted. Shared by definition and handler
+// actions so an optional payload behaves the same in either form.
+type ActionInputDispatcher<I> = undefined extends I ? (input?: I) => void : (input: I) => void;
 
 // Distributive over T so a mixed definition|handler union yields a union of
 // dispatchers (calling it must satisfy every alternative), never a
 // zero-argument fallback that would let a required payload be omitted.
 type ActionDispatcher<T> = T extends ActionDefinition<any, infer I, any>
-  ? (input: I) => void
+  ? ActionInputDispatcher<I>
   : T extends SimpleActionHandler<any, infer I>
-  ? SimpleActionDispatcher<I>
+  ? ActionInputDispatcher<I>
   : never;
 
 export type ActionDispatchers<A> = {

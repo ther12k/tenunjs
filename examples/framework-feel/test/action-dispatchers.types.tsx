@@ -36,6 +36,12 @@ defineScreen({
     resetCompleted: defineAction<PlanState, void>({
       run({ state }) { state.completed = 0; },
     }),
+    restoreDraft: defineAction<PlanState, string | undefined>({
+      run({ state, input }) { state.title = input ?? "Untitled plan"; },
+    }),
+    importAnything: defineAction<PlanState>({
+      run({ state, input }) { if (typeof input === "string") state.title = input; },
+    }),
   },
   view({ state, actions }) {
     if (false) {
@@ -55,6 +61,13 @@ defineScreen({
       // @ts-expect-error Omission does not allow other payload types.
       actions.restoreTitle(123);
       actions.resetCompleted();
+      // Optional/unknown ActionDefinition payloads may be omitted, like handlers.
+      actions.restoreDraft();
+      actions.restoreDraft("Draft");
+      // @ts-expect-error Omission does not allow other payload types.
+      actions.restoreDraft(123);
+      actions.importAnything();
+      actions.importAnything("Draft");
       actions.setCompleted(1);
       // @ts-expect-error A typed ActionDefinition still requires its payload.
       actions.setCompleted();
@@ -76,6 +89,9 @@ defineScreen({
 type MixedActions = {
   rename: ActionDefinition<PlanState, string> | SimpleActionHandler<PlanState, string>;
   widened: ActionDefinition<PlanState, string> | SimpleActionHandler<PlanState, number>;
+  restore: ActionDefinition<PlanState, string | undefined> | SimpleActionHandler<PlanState, string | undefined>;
+  requiredDef: ActionDefinition<PlanState, string> | SimpleActionHandler<PlanState, string | undefined>;
+  unknownDef: ActionDefinition<PlanState> | SimpleActionHandler<PlanState>;
 };
 declare const mixed: ActionDispatchers<MixedActions>;
 if (false) {
@@ -89,4 +105,32 @@ if (false) {
   mixed.widened("Release day");
   // @ts-expect-error Different required payloads admit no single call.
   mixed.widened(123);
+  // Both alternatives optional: omission and payload both admitted.
+  mixed.restore();
+  mixed.restore("Draft");
+  // @ts-expect-error Optional mixed union still rejects other types.
+  mixed.restore(123);
+  // One required alternative: omission stays an error.
+  mixed.requiredDef("Draft");
+  // @ts-expect-error A required definition alternative cannot be omitted.
+  mixed.requiredDef();
+  // Unknown payloads admit omission and any payload.
+  mixed.unknownDef();
+  mixed.unknownDef(123);
+}
+
+// Widened record: dispatchers stay callable per the widened union, and a
+// required-payload record still rejects omission.
+declare const widenedRecord: ActionDispatchers<
+  Record<string, ActionDefinition<PlanState, string> | SimpleActionHandler<PlanState, string>>
+>;
+declare const optionalRecord: ActionDispatchers<
+  Record<string, ActionDefinition<PlanState, string | undefined>>
+>;
+if (false) {
+  widenedRecord.rename("Release day");
+  // @ts-expect-error Widened required payloads cannot be omitted.
+  widenedRecord.rename();
+  optionalRecord.restore();
+  optionalRecord.restore("Draft");
 }
