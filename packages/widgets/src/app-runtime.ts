@@ -746,7 +746,16 @@ export class ApplicationRuntime {
     // Once the host has accepted removal/readOnly, no pending proposal
     // rendered before that cancellation can resurrect its session.
     if (this.activeTextInput && !candidate.textInput) this.endTextInput();
-    else this.activeTextInput = candidate.textInput;
+    else if (candidate.textInput !== this.activeTextInput) {
+      // Acceptance advances the authoritative session (e.g. a controller
+      // overwrite at revision+1). Bump the epoch so candidates rendered
+      // before this acceptance — which captured the old epoch and may
+      // carry the same revision for different text — cannot later be
+      // accepted and alias/regress the session. They fail closed and
+      // the host re-renders against the new epoch.
+      this.textInputEpoch++;
+      this.activeTextInput = candidate.textInput;
+    }
     for (const gen of [...this.pendingBindings.keys()]) {
       if (gen <= sceneGen) this.pendingBindings.delete(gen);
     }

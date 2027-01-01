@@ -433,6 +433,40 @@ describe("accepted text scene ownership", () => {
     expect(f.submits).toEqual(["A"]);
   });
 
+  test("accepting an advanced text session retires older-epoch candidates (no revision aliasing)", () => {
+    const f = editorFixture();
+    const a = f.focus();
+    // Two pending candidates rendered before either is accepted: both
+    // claim revision+1, for different controller text.
+    f.state.value = "one";
+    f.app.setLocale("id-ID");
+    const b = f.scene();
+    f.state.value = "two";
+    f.app.setLocale("en-US");
+    const c = f.scene();
+    expect(f.field(b).revision).toBe(f.field(a).revision + 1);
+    expect(f.field(c).revision).toBe(f.field(b).revision);
+    expect(f.field(c).text).toBe("two");
+
+    // Accepting B advances the authoritative session and bumps the epoch,
+    // so C (rendered under the old epoch) can no longer be accepted and
+    // alias the same revision to different text.
+    expect(f.ack(b).applied).toBe(true);
+    expect(f.ack(c).applied).toBe(false);
+    expect(f.app.acceptedSceneGen()).toBe(b.sceneGen);
+
+    // Live controller text is still "two", so editing against B's
+    // accepted "one" fails closed instead of aliasing revision+1.
+    expect(() => f.edit(b, "edited")).toThrow("STALE_TEXT_REVISION");
+    // A fresh render under the new epoch accepts and edits cleanly.
+    const d = f.scene();
+    expect(f.field(d).text).toBe("two");
+    expect(f.ack(d).applied).toBe(true);
+    expect(f.app.acceptedSceneGen()).toBe(d.sceneGen);
+    f.edit(d, "edited");
+    expect(f.state.value).toBe("edited");
+  });
+
   test("a queued IME edit cannot overwrite an unannounced controller value", () => {
     const f = editorFixture();
     const a = f.focus();
