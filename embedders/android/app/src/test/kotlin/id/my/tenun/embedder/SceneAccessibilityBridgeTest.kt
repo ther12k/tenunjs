@@ -326,6 +326,55 @@ class SceneAccessibilityBridgeTest {
         assertFalse("an adjacent line must use the editor outline's focus color",
             after.copy(ops = afterPaint.map { if (it == caret) wrongColorCaret else it })
                 .isOwnerlessFocusResponseTo(before, field))
+
+        fun rejectsInRunBoxChange(index: Int, rect: DisplayListScene.Rect) {
+            val changed = afterPaint.toMutableList().apply { this[index] = DisplayListScene.Op.RectOp(rect) }
+            assertFalse(after.copy(ops = changed).isOwnerlessFocusResponseTo(before, field))
+        }
+        rejectsInRunBoxChange(0, fill.copy(color = "#00ff00"))
+        rejectsInRunBoxChange(0, fill.copy(colorTo = "#00ff00"))
+        rejectsInRunBoxChange(1, outline.copy(color = focusColor, strokeWidth = 1f))
+        rejectsInRunBoxChange(1, outline.copy(color = "#00ff00", strokeWidth = 2f))
+    }
+
+    @Test
+    fun ownerlessFocusKeepsAnUnfocusedLabelCueDistinctFromTheValueForeground() {
+        val field = node("title", role = "textfield", pressTapId = 0).copy(
+            x = 10f, y = 30f, w = 52f, h = 60f, pressIsFocus = true
+        )
+        val input = TextInputDescriptor(field.id, field.x, field.y, field.w, field.h, "",
+            TextInputSelection(0, 0), null, false, 0, 0, "text", "done", false, "A😀BC")
+        val fill = DisplayListScene.Rect(10f, 30f, 52f, 60f, 8f, "#ffffff", false, 3f, null, 0f)
+        val outline = fill.copy(stroked = true, strokeWidth = 1f, color = "#80859a")
+        val foreground = "#1b243b"
+        val focusColor = "#4059b8"
+        val clip = DisplayListScene.Clip(22f, 32f, 28f, 56f)
+        // The label window fits four UTF-16 units, including the whole emoji.
+        val label = DisplayListScene.Text(22f, 47f, "A😀B", 12f, 500, foreground, clip = clip)
+        val placeholder = DisplayListScene.Op.TextOp(
+            DisplayListScene.Text(22f, 73.2f, "Go", 17f, 400, foreground, clip = clip)
+        )
+        val caret = DisplayListScene.Op.LineOp(22f, 56.2f, 22f, 75.2f, focusColor, 1f)
+        fun run(focused: Boolean, labelText: String = label.text, unfocusedColor: String = foreground): DisplayListScene {
+            val ops = buildList {
+                add(DisplayListScene.Op.RectOp(fill))
+                add(DisplayListScene.Op.RectOp(if (focused) outline.copy(color = focusColor, strokeWidth = 2f) else outline))
+                add(DisplayListScene.Op.TextOp(label.copy(text = labelText, color = if (focused) focusColor else unfocusedColor)))
+                add(placeholder)
+                if (focused) add(caret)
+                add(DisplayListScene.Op.TextInputOp(if (focused) input.copy(focused = true, sessionId = 1) else input))
+            }
+            return DisplayListScene(320f, 480f, "#101014", ops, emptyList(),
+                semantics = SceneSemantics(listOf(if (focused) field.copy(focused = true) else field)))
+        }
+        val focused = run(true)
+        assertTrue("clipped label with a shared foreground is canonical", focused.isOwnerlessFocusResponseTo(run(false), field))
+        assertFalse("the unfocused label's red cue is not editor foreground",
+            focused.isOwnerlessFocusResponseTo(run(false, unfocusedColor = "#ff0000"), field))
+        for (noncanonical in listOf("", "A😀", "A😀BC")) {
+            assertFalse("a shared prefix is not the emitted label window: '$noncanonical'",
+                run(true, noncanonical).isOwnerlessFocusResponseTo(run(false, noncanonical), field))
+        }
     }
 
     @Test

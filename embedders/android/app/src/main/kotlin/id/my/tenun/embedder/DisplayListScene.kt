@@ -303,12 +303,14 @@ data class DisplayListScene(
             index--
             line
         } else null
-        // Recognize the slot, but compare visible value/placeholder as-is.
-        if (textAt(400, valueSize, baseline) != null) index--
+        // The value/placeholder stays exact, but also witnesses the theme
+        // foreground used by an unfocused label in this same paint run.
+        val value = textAt(400, valueSize, baseline)
+        if (value != null) index--
         val labelIndex = index
         val label = if (field.label.isNotEmpty() && innerWidth > 0f && field.h > 0f) {
             textAt(500, minOf(12f, valueSize), field.y + minOf(field.h, 17f))?.takeIf {
-                it.x.near(clip.x) && field.label.startsWith(it.text)
+                it.x.near(clip.x) && it.text == field.visibleLabelWindow()
             } ?: return
         } else null
         if (label != null) index--
@@ -320,21 +322,41 @@ data class DisplayListScene(
         ) return
         val focusWidth = if (field.focused) 2f else 1f
         if (outline.strokeWidth != focusWidth) return
+        // Without a value/placeholder op, the wire has no foreground witness.
+        val labelColor = if (field.focused) outline.color else value?.color
+        if (label != null && labelColor != null && label.color != labelColor) return
         if (caret != null) {
             // Match placeTextField's UTF-16 text advance and caret reveal.
-            val extent = field.selection.extent * valueSize * EDITOR_CHAR_WIDTH_FACTOR
+            val extent = field.selection.extent * valueSize * EDITOR_CHAR_WIDTH_FACTOR.toFloat()
             val offset = maxOf(0f, extent - innerWidth + 1f)
             val x = clip.x + (extent - offset).coerceIn(0f, innerWidth)
             if (!field.matchesAnchor(caret.fixed, caret.anchor, caret.anchorSize) ||
                 caret.strokeWidth != 1f || caret.color != outline.color ||
                 !caret.x1.near(x) || caret.x1 != caret.x2 ||
-                !caret.y1.near(maxOf(field.y, baseline - valueSize)) || !caret.y2.near(minOf(field.y + field.h, baseline + 2f)) ||
-                (label != null && label.color != outline.color)
+                !caret.y1.near(maxOf(field.y, baseline - valueSize)) || !caret.y2.near(minOf(field.y + field.h, baseline + 2f))
             ) return
             removeAt(lastIndex)
         }
+        // Keep the fill exact. The unfocused outline has its own palette
+        // role; only the focused outline must share the caret/label color.
         this[index] = Op.RectOp(outline.copy(color = "", strokeWidth = 0f))
         if (label != null) this[labelIndex] = Op.TextOp(label.copy(color = ""))
+    }
+
+    private fun TextInputDescriptor.visibleLabelWindow(): String {
+        val width = w.toDouble() - 2 * minOf(12.0, w.toDouble() / 2.0)
+        val size = minOf(12.0, h.toDouble() / 3.0)
+        // fieldTextWindow iterates code points, but measures UTF-16 units.
+        // Use the JS accumulation order, without accepting arbitrary prefixes.
+        var end = 0
+        var cursor = 0.0
+        while (end < label.length) {
+            val units = Character.charCount(label.codePointAt(end))
+            cursor += units * size * EDITOR_CHAR_WIDTH_FACTOR
+            if (cursor > width) break
+            end += units
+        }
+        return label.substring(0, end)
     }
 
     private fun Rect.isEditorBox(field: TextInputDescriptor, radius: Float): Boolean =
@@ -375,7 +397,7 @@ data class DisplayListScene(
     companion object {
         /** Scene `version` this host understands; higher versions are contract violations. */
         const val SUPPORTED_SCENE_VERSION = 1
-        private const val EDITOR_CHAR_WIDTH_FACTOR = 0.56f // packages/widgets/src/display-list.ts
+        private const val EDITOR_CHAR_WIDTH_FACTOR = 0.56 // packages/widgets/src/display-list.ts
 
         private fun textClip(op: JSONObject): Clip? {
             if (!op.has("clip")) return null
