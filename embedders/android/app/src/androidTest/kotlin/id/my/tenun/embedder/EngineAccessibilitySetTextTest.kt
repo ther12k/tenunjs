@@ -34,7 +34,8 @@ class EngineAccessibilitySetTextTest {
         hasOwner: Boolean = true,
         replaceOnTap: Boolean = false,
         declaresFocus: Boolean = true,
-        moveViewportOnFocus: Boolean = false
+        moveViewportOnFocus: Boolean = false,
+        changeRecordOutlineOnFocus: Boolean = false
     ): ByteArray = """
         (function () {
           var nextSession = 1, routeEpoch = 1, generation = 0, accepted = 0, editCount = 0;
@@ -65,6 +66,20 @@ class EngineAccessibilitySetTextTest {
                 w:300, h:150, contentHeight:220, ops:[
                   {op:'text', x:10, y:16, text:input.focused ? 'Record B' : 'Record A'}, input]}, notes];
               scene.taps[0].scroll = scene.semantics.nodes[0].scroll = 'record';
+            }
+            if ($changeRecordOutlineOnFocus) {
+              var focusColor = '#4455cc';
+              scene.ops = [
+                {op:'outline', x:10, y:20, w:280, h:64, r:0, width:1, color:input.focused ? '#00ff00' : '#ff0000'},
+                {op:'rect', x:10, y:20, w:280, h:64, r:8, color:'#ffffff'},
+                {op:'outline', x:10, y:20, w:280, h:64, r:8, width:input.focused ? 2 : 1,
+                  color:input.focused ? focusColor : '#222222'},
+                {op:'text', x:22, y:37, size:12, text:'Title', weight:500,
+                  color:input.focused ? focusColor : '#222222', clip:{x:22,y:22,w:256,h:60}}
+              ];
+              if (input.focused) scene.ops.push(
+                {op:'line', x1:22, x2:22, y1:49.08, y2:68.08, width:1, color:focusColor});
+              scene.ops.push(input, notes);
             }
             if ($hasOwner) {
               scene.semantics.ownerId='editor#'+routeEpoch;
@@ -263,6 +278,33 @@ class EngineAccessibilitySetTextTest {
                 assertEquals(180f, region.y, 0f)
                 assertEquals("Record B", region.ops.filterIsInstance<DisplayListScene.Op.TextOp>().single().text.text)
                 assertEquals("", scene.focusedEditableInput()!!.input.text)
+                assertEquals("0", engine.dispatchActionResult("TEST_EDIT_COUNT"))
+                assertNull(provider.createAccessibilityNodeInfo(old))
+            } finally {
+                view.engine = null
+                engine.destroy()
+            }
+        }
+    }
+
+    @Test
+    fun ownerlessSetTextDoesNotEditAfterASeparateRecordOutlineChanges() {
+        instrumentation.runOnMainSync {
+            val engine = TenunEngine(bundle(hasOwner = false, changeRecordOutlineOnFocus = true))
+            val view = TenunSurfaceView(instrumentation.targetContext)
+            try {
+                view.layout(0, 0, 320, 480)
+                view.engine = engine
+                val provider = view.accessibilityNodeProvider!!
+                val (old, info) = findNodeByLabel(provider, "Title")
+                assertTrue(info.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT })
+                assertFalse(provider.performAction(old, AccessibilityNodeInfo.ACTION_SET_TEXT, setTextArguments("wrong record")))
+                val scene = view.committedSceneForTest().first!!
+                val changed = (scene.ops.first() as DisplayListScene.Op.RectOp).rect
+                assertEquals(0f, changed.radius, 0f)
+                assertEquals("#00ff00", changed.color)
+                assertTrue("the focus tap committed", descriptorOf(view, "title").focused)
+                assertEquals("", descriptorOf(view, "title").text)
                 assertEquals("0", engine.dispatchActionResult("TEST_EDIT_COUNT"))
                 assertNull(provider.createAccessibilityNodeInfo(old))
             } finally {

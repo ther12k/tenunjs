@@ -228,13 +228,12 @@ class SceneAccessibilityBridgeTest {
             listOf(DisplayListScene.Tap(field.x, field.y, field.w, field.h, "tap", "{\"id\":0}", scroll = "record")),
             semantics = SceneSemantics(listOf(field)))
         val focused = region.copy(ops = listOf(heading,
-            DisplayListScene.Op.LineOp(50f, 45.466667f, 50f, 60.8f, "#ffffff", 1f),
             DisplayListScene.Op.TextInputOp(input.copy(focused = true, sessionId = 1))))
         val after = before.copy(ops = listOf(focused), semantics = SceneSemantics(listOf(field.copy(focused = true))))
         val moved = after.copy(ops = listOf(focused.copy(y = 200f)))
         val relabeled = after.copy(ops = listOf(focused.copy(ops = listOf(
             heading.copy(text = heading.text.copy(text = "Record B"))) + focused.ops.drop(1))))
-        assertTrue("caret paint is not a rebind", after.isOwnerlessFocusResponseTo(before, field))
+        assertTrue("the editor stayed in the same viewport", after.isOwnerlessFocusResponseTo(before, field))
         assertFalse("same local field in a moved viewport is not continuity", moved.isOwnerlessFocusResponseTo(before, field))
         assertFalse("paint-only record label changed", relabeled.isOwnerlessFocusResponseTo(before, field))
         val resized = after.copy(ops = listOf(focused.copy(h = 80f)))
@@ -273,6 +272,60 @@ class SceneAccessibilityBridgeTest {
             .isOwnerlessFocusResponseTo(before, field))
         assertFalse("an ordinary line is not a caret", after.copy(ops = after.ops.filterNot { it == rule })
             .isOwnerlessFocusResponseTo(before, field))
+    }
+
+    @Test
+    fun ownerlessFocusOnlyIgnoresChromeFromTheTextFieldPaintRun() {
+        val field = node("title", role = "textfield", pressTapId = 0).copy(
+            x = 10f, y = 30f, w = 100f, h = 40f, pressIsFocus = true
+        )
+        val input = TextInputDescriptor(field.id, field.x, field.y, field.w, field.h, "",
+            TextInputSelection(0, 0), null, false, 0, 0, "text", "done", false, "Title")
+        val fill = DisplayListScene.Rect(10f, 30f, 100f, 40f, 8f, "#ffffff", false, 3f, null, 0f)
+        val outline = fill.copy(stroked = true, strokeWidth = 1f, color = "#222222")
+        val label = DisplayListScene.Text(22f, 47f, "Title", 12f, 500, "#222222",
+            clip = DisplayListScene.Clip(22f, 32f, 76f, 36f))
+        val focusColor = "#4455cc"
+        val caret = DisplayListScene.Op.LineOp(22f, 45.466667f, 22f, 60.8f, focusColor, 1f)
+        val beforePaint = listOf(DisplayListScene.Op.RectOp(fill), DisplayListScene.Op.RectOp(outline),
+            DisplayListScene.Op.TextOp(label), DisplayListScene.Op.TextInputOp(input))
+        val afterPaint = listOf(DisplayListScene.Op.RectOp(fill),
+            DisplayListScene.Op.RectOp(outline.copy(color = focusColor, strokeWidth = 2f)),
+            DisplayListScene.Op.TextOp(label.copy(color = focusColor)), caret,
+            DisplayListScene.Op.TextInputOp(input.copy(focused = true, sessionId = 1)))
+        val before = DisplayListScene(320f, 480f, "#101014", beforePaint, emptyList(),
+            semantics = SceneSemantics(listOf(field)))
+        val after = before.copy(ops = afterPaint, semantics = SceneSemantics(listOf(field.copy(focused = true))))
+        assertTrue("TextField focus chrome alone preserves continuity", after.isOwnerlessFocusResponseTo(before, field))
+
+        fun rejectsSeparatePaint(old: DisplayListScene.Op, new: DisplayListScene.Op) {
+            for (prefix in listOf(true, false)) {
+                fun withDecoration(paint: List<DisplayListScene.Op>, decoration: DisplayListScene.Op) =
+                    if (prefix) listOf(decoration) + paint else paint + decoration
+                val original = before.copy(ops = withDecoration(beforePaint, old))
+                assertTrue("unchanged overlapping paint is allowed",
+                    after.copy(ops = withDecoration(afterPaint, old)).isOwnerlessFocusResponseTo(original, field))
+                assertFalse("separate paint changed: $old → $new",
+                    after.copy(ops = withDecoration(afterPaint, new)).isOwnerlessFocusResponseTo(original, field))
+            }
+        }
+        for (radius in listOf(0f, 8f)) {
+            val red = outline.copy(radius = radius, color = "#ff0000")
+            rejectsSeparatePaint(DisplayListScene.Op.RectOp(red), DisplayListScene.Op.RectOp(red.copy(color = "#00ff00")))
+        }
+        rejectsSeparatePaint(DisplayListScene.Op.TextOp(label), DisplayListScene.Op.TextOp(label.copy(color = "#00ff00")))
+        rejectsSeparatePaint(DisplayListScene.Op.RectOp(fill), DisplayListScene.Op.RectOp(fill.copy(color = "#00ff00")))
+        rejectsSeparatePaint(DisplayListScene.Op.RectOp(outline), DisplayListScene.Op.RectOp(outline.copy(shadow = 2f)))
+        rejectsSeparatePaint(caret, caret.copy(color = "#00ff00"))
+
+        val displacedCaret = caret.copy(x1 = 50f, x2 = 50f)
+        assertFalse("caret-shaped paint at the wrong text offset is not editor chrome",
+            after.copy(ops = afterPaint.map { if (it == caret) displacedCaret else it })
+                .isOwnerlessFocusResponseTo(before, field))
+        val wrongColorCaret = caret.copy(color = "#00ff00")
+        assertFalse("an adjacent line must use the editor outline's focus color",
+            after.copy(ops = afterPaint.map { if (it == caret) wrongColorCaret else it })
+                .isOwnerlessFocusResponseTo(before, field))
     }
 
     @Test

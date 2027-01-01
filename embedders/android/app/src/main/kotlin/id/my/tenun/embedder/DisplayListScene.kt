@@ -257,58 +257,89 @@ data class DisplayListScene(
 
     /** Keep the ordered paint tree, including the full geometry of each viewport. */
     private fun focusPaintContext(ops: List<Op>, focusIds: Set<String>): List<Op> {
-        val fields = ops.filterIsInstance<Op.TextInputOp>().map { it.input }.filter { it.id in focusIds }
-        return ops.mapIndexedNotNull { index, op ->
-            when (op) {
+        val result = mutableListOf<Op>()
+        for (op in ops) {
+            result.add(when (op) {
                 is Op.ScrollRegionOp -> op.copy(ops = focusPaintContext(op.ops, focusIds))
-                is Op.TextInputOp -> if (op.input.id !in focusIds) op else Op.TextInputOp(op.input.copy(
-                    focused = false, sessionId = 0, revision = 0,
-                    selection = TextInputSelection(0, 0), composing = null
-                ))
-                is Op.LineOp -> {
-                    val field = (ops.getOrNull(index + 1) as? Op.TextInputOp)?.input
-                    if (field != null && field.id in focusIds && op.isEditorCaret(field)) null else op
+                is Op.TextInputOp -> if (op.input.id !in focusIds) op else {
+                    result.normalizeEditorChrome(op.input)
+                    Op.TextInputOp(op.input.copy(focused = false, sessionId = 0, revision = 0,
+                        selection = TextInputSelection(0, 0), composing = null))
                 }
-                is Op.RectOp -> if (rectIsFocusOutline(op.rect, fields)) {
-                    Op.RectOp(op.rect.copy(color = "", strokeWidth = 0f))
-                } else op
-                is Op.TextOp -> if (fields.any { op.text.isEditorLabel(it) }) {
-                    Op.TextOp(op.text.copy(color = ""))
-                } else op
                 else -> op
-            }
+            })
         }
+        return result
     }
 
-    // Only the ordinary TextField chrome from placeTextField may differ.
-    // In particular, never drop fills or value glyphs just because they
-    // overlap a field: they might be paint-only context for another record.
-    private fun rectIsFocusOutline(rect: Rect, fields: List<TextInputDescriptor>): Boolean =
-        rect.stroked && (rect.strokeWidth == 1f || rect.strokeWidth == 2f) && fields.any {
-            rect.x == it.x && rect.y == it.y && rect.w == it.w && rect.h == it.h &&
-                it.matchesAnchor(rect.fixed, rect.anchor, rect.anchorSize)
-        }
-
-    private fun Text.isEditorLabel(field: TextInputDescriptor): Boolean {
+    /**
+     * Wire v1 has no per-op owner. Recognize only the contiguous
+     * fill → outline → label? → value? → caret? → descriptor run emitted
+     * by placeTextField, in the descriptor's own paint list. Matching the
+     * field's bounds alone does not make a decoration editor chrome.
+     * Selection/composition paint or unrecognized runs stay exact.
+     */
+    private fun MutableList<Op>.normalizeEditorChrome(field: TextInputDescriptor) {
+        if (field.composing != null || (field.focused && field.selection.base != field.selection.extent)) return
         val inset = minOf(12f, field.w / 2f)
         val verticalInset = minOf(2f, field.h / 2f)
-        val bounds = clip ?: return false
-        return weight == 500 && text.isNotEmpty() && field.label.startsWith(text) &&
-            field.matchesAnchor(fixed, anchor, anchorSize) && x.near(field.x + inset) &&
-            y.near(field.y + minOf(field.h, 17f)) && size.near(minOf(12f, field.h / 3f)) &&
-            bounds.x.near(field.x + inset) && bounds.y.near(field.y + verticalInset) &&
-            bounds.w.near(field.w - 2 * inset) && bounds.h.near(field.h - 2 * verticalInset)
+        val innerWidth = field.w - 2 * inset
+        val valueSize = minOf(17f, field.h / 3f)
+        val baseline = field.y + minOf(field.h, if (field.label.isNotEmpty()) field.h * 0.72f else field.h / 2f + valueSize * 0.36f)
+        val clip = Clip(field.x + inset, field.y + verticalInset, innerWidth, field.h - 2 * verticalInset)
+        var index = lastIndex
+        fun textAt(weight: Int, size: Float, y: Float): Text? {
+            val text = (getOrNull(index) as? Op.TextOp)?.text ?: return null
+            val bounds = text.clip ?: return null
+            return text.takeIf {
+                it.weight == weight && it.size.near(size) && it.y.near(y) && it.width == null && it.align == null &&
+                    field.matchesAnchor(it.fixed, it.anchor, it.anchorSize) &&
+                    bounds.x.near(clip.x) && bounds.y.near(clip.y) && bounds.w.near(clip.w) && bounds.h.near(clip.h)
+            }
+        }
+
+        val caret = if (field.focused) {
+            val line = getOrNull(index) as? Op.LineOp ?: return
+            index--
+            line
+        } else null
+        // Recognize the slot, but compare visible value/placeholder as-is.
+        if (textAt(400, valueSize, baseline) != null) index--
+        val labelIndex = index
+        val label = if (field.label.isNotEmpty() && innerWidth > 0f && field.h > 0f) {
+            textAt(500, minOf(12f, valueSize), field.y + minOf(field.h, 17f))?.takeIf {
+                it.x.near(clip.x) && field.label.startsWith(it.text)
+            } ?: return
+        } else null
+        if (label != null) index--
+        val outline = (getOrNull(index) as? Op.RectOp)?.rect ?: return
+        val fill = (getOrNull(index - 1) as? Op.RectOp)?.rect ?: return
+        val radius = minOf(8f, field.w / 2f, field.h / 2f)
+        if (!fill.isEditorBox(field, radius) || fill.stroked ||
+            !outline.isEditorBox(field, radius) || !outline.stroked
+        ) return
+        val focusWidth = if (field.focused) 2f else 1f
+        if (outline.strokeWidth != focusWidth) return
+        if (caret != null) {
+            // Match placeTextField's UTF-16 text advance and caret reveal.
+            val extent = field.selection.extent * valueSize * EDITOR_CHAR_WIDTH_FACTOR
+            val offset = maxOf(0f, extent - innerWidth + 1f)
+            val x = clip.x + (extent - offset).coerceIn(0f, innerWidth)
+            if (!field.matchesAnchor(caret.fixed, caret.anchor, caret.anchorSize) ||
+                caret.strokeWidth != 1f || caret.color != outline.color ||
+                !caret.x1.near(x) || caret.x1 != caret.x2 ||
+                !caret.y1.near(maxOf(field.y, baseline - valueSize)) || !caret.y2.near(minOf(field.y + field.h, baseline + 2f)) ||
+                (label != null && label.color != outline.color)
+            ) return
+            removeAt(lastIndex)
+        }
+        this[index] = Op.RectOp(outline.copy(color = "", strokeWidth = 0f))
+        if (label != null) this[labelIndex] = Op.TextOp(label.copy(color = ""))
     }
 
-    private fun Op.LineOp.isEditorCaret(field: TextInputDescriptor): Boolean {
-        val inset = minOf(12f, field.w / 2f)
-        val size = minOf(17f, field.h / 3f)
-        val baseline = field.y + minOf(field.h, if (field.label.isNotEmpty()) field.h * 0.72f else field.h / 2f + size * 0.36f)
-        return field.focused && field.selection.base == field.selection.extent &&
-            field.matchesAnchor(fixed, anchor, anchorSize) && strokeWidth == 1f &&
-            x1 == x2 && x1 in (field.x + inset)..(field.x + field.w - inset) &&
-            y1.near(maxOf(field.y, baseline - size)) && y2.near(minOf(field.y + field.h, baseline + 2f))
-    }
+    private fun Rect.isEditorBox(field: TextInputDescriptor, radius: Float): Boolean =
+        x == field.x && y == field.y && w == field.w && h == field.h && this.radius.near(radius) &&
+            shadow == 0f && colorTo == null && field.matchesAnchor(fixed, anchor, anchorSize)
 
     private fun TextInputDescriptor.matchesAnchor(fixed: Boolean, anchor: String?, anchorSize: Float?): Boolean =
         this.fixed == fixed && this.anchor == anchor && this.anchorSize == anchorSize
@@ -344,6 +375,7 @@ data class DisplayListScene(
     companion object {
         /** Scene `version` this host understands; higher versions are contract violations. */
         const val SUPPORTED_SCENE_VERSION = 1
+        private const val EDITOR_CHAR_WIDTH_FACTOR = 0.56f // packages/widgets/src/display-list.ts
 
         private fun textClip(op: JSONObject): Clip? {
             if (!op.has("clip")) return null
