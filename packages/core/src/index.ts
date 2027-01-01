@@ -74,12 +74,17 @@ export function defineController<
 // Omission sends undefined; the default unknown input still accepts both forms.
 type SimpleActionDispatcher<I> = undefined extends I ? (input?: I) => void : (input: I) => void;
 
+// Distributive over T so a mixed definition|handler union yields a union of
+// dispatchers (calling it must satisfy every alternative), never a
+// zero-argument fallback that would let a required payload be omitted.
+type ActionDispatcher<T> = T extends ActionDefinition<any, infer I, any>
+  ? (input: I) => void
+  : T extends SimpleActionHandler<any, infer I>
+  ? SimpleActionDispatcher<I>
+  : never;
+
 export type ActionDispatchers<A> = {
-  [K in keyof A]: A[K] extends ActionDefinition<any, infer I, any>
-    ? (input: I) => void
-    : A[K] extends SimpleActionHandler<any, infer I>
-    ? SimpleActionDispatcher<I>
-    : () => void;
+  [K in keyof A]: ActionDispatcher<A[K]>;
 };
 
 export interface SingleFileScreenConfig<

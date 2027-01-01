@@ -1,4 +1,11 @@
-import { defineAction, defineScreen, type ScreenActionContext } from "@tenunjs/core";
+import {
+  defineAction,
+  defineScreen,
+  type ActionDefinition,
+  type ActionDispatchers,
+  type ScreenActionContext,
+  type SimpleActionHandler,
+} from "@tenunjs/core";
 import { Button, Column, TextField } from "@tenunjs/widgets";
 
 interface PlanState {
@@ -63,3 +70,23 @@ defineScreen({
     );
   },
 });
+
+// Mixed definition|handler unions: every alternative requires a string, so
+// omission must stay an error (Dot F-ACTION-DISPATCHER-MIXED-UNION).
+type MixedActions = {
+  rename: ActionDefinition<PlanState, string> | SimpleActionHandler<PlanState, string>;
+  widened: ActionDefinition<PlanState, string> | SimpleActionHandler<PlanState, number>;
+};
+declare const mixed: ActionDispatchers<MixedActions>;
+if (false) {
+  mixed.rename("Release day");
+  // @ts-expect-error A mixed union still requires its payload.
+  mixed.rename();
+  // @ts-expect-error Button invokes onPress without a payload.
+  const noArg: () => void = mixed.rename;
+  void noArg;
+  // @ts-expect-error Different required payloads admit no single call.
+  mixed.widened("Release day");
+  // @ts-expect-error Different required payloads admit no single call.
+  mixed.widened(123);
+}
