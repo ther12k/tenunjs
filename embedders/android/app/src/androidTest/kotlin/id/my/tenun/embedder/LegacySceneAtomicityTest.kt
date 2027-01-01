@@ -58,9 +58,9 @@ class LegacySceneAtomicityTest {
         })();
     """.trimIndent()
 
-    private fun touch(view: TenunSurfaceView, action: Int) {
+    private fun touch(view: TenunSurfaceView, action: Int, x: Float = 20f, y: Float = 30f) {
         val now = SystemClock.uptimeMillis()
-        val event = MotionEvent.obtain(now, now, action, 20f, 30f, 0)
+        val event = MotionEvent.obtain(now, now, action, x, y, 0)
         try {
             view.onTouchEvent(event)
         } finally {
@@ -77,6 +77,36 @@ class LegacySceneAtomicityTest {
             ) return id
         }
         return null
+    }
+
+    @Test
+    fun malformedLegacyValuePreservesDraftUntilRealAddEntry() {
+        val context = instrumentation.targetContext
+        val notes = context.assets.open("tenun_app.js").use { it.readBytes() }
+        instrumentation.runOnMainSync {
+            val engine = TenunEngine(notes)
+            val view = TenunSurfaceView(context)
+            try {
+                view.engine = engine
+                val editor = view.onCreateInputConnection(EditorInfo()) ?: error("no legacy editor")
+                assertTrue(editor.commitText("Local title", 1))
+                assertFalse(view.syncFromScene(
+                    """{"root":{"children":[{"type":"listItem","title":"Partial"},
+                        {"type":"input","field":"title"}]}}"""
+                ))
+                assertEquals("Local title", view.titleField.displayText)
+                assertTrue(view.entries.isEmpty())
+
+                val button = view.buttonRect
+                touch(view, MotionEvent.ACTION_DOWN, button.centerX(), button.centerY())
+                touch(view, MotionEvent.ACTION_UP, button.centerX(), button.centerY())
+                assertEquals(listOf("Local title"), view.entries)
+                assertEquals("", view.titleField.displayText)
+            } finally {
+                view.engine = null
+                engine.destroy()
+            }
+        }
     }
 
     @Test
@@ -107,6 +137,10 @@ class LegacySceneAtomicityTest {
                       {"type":"listItem","title":"Partial","details":""},
                       {"type":"button","text":"Partial"},
                       "malformed child"
+                    ]}}""",
+                    """{"root":{"children":[
+                      {"type":"listItem","title":"Partial"},
+                      {"type":"input","field":"title"}
                     ]}}"""
                 )
                 for (candidate in malformed) {

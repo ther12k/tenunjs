@@ -33,10 +33,11 @@ class EngineAccessibilitySetTextTest {
     private fun bundle(
         hasOwner: Boolean = true,
         replaceOnTap: Boolean = false,
-        declaresFocus: Boolean = true
+        declaresFocus: Boolean = true,
+        moveViewportOnFocus: Boolean = false
     ): ByteArray = """
         (function () {
-          var nextSession = 1, routeEpoch = 1, generation = 0, accepted = 0;
+          var nextSession = 1, routeEpoch = 1, generation = 0, accepted = 0, editCount = 0;
           var input = {op:'text-input', id:'title', x:10, y:20, w:280, h:64,
             text:'', selection:{base:0,extent:0}, composing:null,
             focused:false, sessionId:0, revision:0, keyboardType:'text',
@@ -59,6 +60,12 @@ class EngineAccessibilitySetTextTest {
                  state:{focused:false, readOnly:true},
                  bounds:{x:10,y:100,w:280,h:64}}
               ]}};
+            if ($moveViewportOnFocus) {
+              scene.ops = [{op:'scroll-region', id:'record', x:20, y:input.focused ? 180 : 60,
+                w:300, h:150, contentHeight:220, ops:[
+                  {op:'text', x:10, y:16, text:input.focused ? 'Record B' : 'Record A'}, input]}, notes];
+              scene.taps[0].scroll = scene.semantics.nodes[0].scroll = 'record';
+            }
             if ($hasOwner) {
               scene.semantics.ownerId='editor#'+routeEpoch;
               scene.sceneGen=++generation;
@@ -73,6 +80,7 @@ class EngineAccessibilitySetTextTest {
               if (applied) accepted=p.sceneGen;
               return JSON.stringify({applied:applied});
             }
+            if (action === 'TEST_EDIT_COUNT') return String(editCount);
             var a = action.toLowerCase();
             if ($hasOwner && action!=='TEST_NEXT_ROUTE' && p.sceneGen!==accepted) throw new Error('stale scene');
             if (action === 'TEST_NEXT_ROUTE') {
@@ -83,6 +91,7 @@ class EngineAccessibilitySetTextTest {
               if (!input.focused) { input.focused=true; input.sessionId=++nextSession; input.revision=0; }
               if ($replaceOnTap) input.text='replacement';
             } else if (action === 'TEXT_EDIT') {
+              editCount++;
               if (!input.focused || p.id !== input.id || p.sessionId !== input.sessionId || p.baseRevision !== input.revision)
                 throw new Error('stale text session/revision');
               if (/[\r\n]/.test(p.text)) throw new Error('single-line input');
@@ -207,6 +216,55 @@ class EngineAccessibilitySetTextTest {
                 assertFalse(provider.performAction(old, AccessibilityNodeInfo.ACTION_SET_TEXT, setTextArguments("wrong field")))
                 assertTrue(descriptorOf(view, "title").focused)
                 assertEquals("replacement", descriptorOf(view, "title").text)
+            } finally {
+                view.engine = null
+                engine.destroy()
+            }
+        }
+    }
+
+    @Test
+    fun realDayPlanAllowsOneShotSetTextAcrossFocusPaint() {
+        val dayPlan = instrumentation.context.assets.open("framework_feel_app.js").use { it.readBytes() }
+        instrumentation.runOnMainSync {
+            val engine = TenunEngine(dayPlan)
+            val view = TenunSurfaceView(instrumentation.targetContext)
+            try {
+                view.layout(0, 0, 720, 1000)
+                view.engine = engine
+                assertNull(view.committedSceneForTest().first!!.semantics!!.ownerId)
+                val provider = view.accessibilityNodeProvider!!
+                val (title, info) = findNodeByLabel(provider, "Plan title")
+                assertTrue(info.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT })
+                assertTrue(provider.performAction(title, AccessibilityNodeInfo.ACTION_SET_TEXT, setTextArguments("Weekend plan")))
+                assertEquals("Weekend plan", descriptorOf(view, "plan-title").text)
+                assertNull(provider.createAccessibilityNodeInfo(title))
+            } finally {
+                view.engine = null
+                engine.destroy()
+            }
+        }
+    }
+
+    @Test
+    fun ownerlessSetTextDoesNotEditTheReplacementInAMovedViewport() {
+        instrumentation.runOnMainSync {
+            val engine = TenunEngine(bundle(hasOwner = false, moveViewportOnFocus = true))
+            val view = TenunSurfaceView(instrumentation.targetContext)
+            try {
+                view.layout(0, 0, 320, 480)
+                view.engine = engine
+                val provider = view.accessibilityNodeProvider!!
+                val (old, info) = findNodeByLabel(provider, "Title")
+                assertTrue(info.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT })
+                assertFalse(provider.performAction(old, AccessibilityNodeInfo.ACTION_SET_TEXT, setTextArguments("wrong record")))
+                val scene = view.committedSceneForTest().first!!
+                val region = scene.ops.filterIsInstance<DisplayListScene.Op.ScrollRegionOp>().single()
+                assertEquals(180f, region.y, 0f)
+                assertEquals("Record B", region.ops.filterIsInstance<DisplayListScene.Op.TextOp>().single().text.text)
+                assertEquals("", scene.focusedEditableInput()!!.input.text)
+                assertEquals("0", engine.dispatchActionResult("TEST_EDIT_COUNT"))
+                assertNull(provider.createAccessibilityNodeInfo(old))
             } finally {
                 view.engine = null
                 engine.destroy()

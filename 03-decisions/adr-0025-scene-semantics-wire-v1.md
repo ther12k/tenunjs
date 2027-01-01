@@ -58,12 +58,16 @@ against it.
    A known-owner explicit field supports one-shot `ACTION_SET_TEXT` via
    its ordinary focus tap and the surviving handle. An ownerless explicit
    field with a declared `focus` action also supports one-shot entry if
-   that tap's accepted response keeps the layout and tap table, makes
-   the expected semantic focus changes, and adopts a fresh matching
-   editor session. Apps must not use a `focus` action to navigate or
-   replace the target. Only the current request may
-   use that session, and only while the accepted scene and session are
-   still current; the original virtual handle stays retired. An unfocused
+   that tap's accepted response keeps the tap table, viewport, and
+   ordered paint unchanged except for recognized editor chrome (outline,
+   label color, and caret), makes the expected semantic focus changes,
+   and adopts a fresh matching editor session. If focus also changes visible
+   value paint (e.g. horizontal caret reveal), the service must reacquire
+   the focused field. Apps must not use `focus` to navigate or replace the
+   target. Identical wire output cannot prove backing-record identity;
+   use an owner or distinct field IDs for distinct targets. Only the current
+   request may use the new session, and only while its scene and viewport
+   remain current; the original virtual handle stays retired. An unfocused
    ownerless field with only a generic press, or a bounds-derived field,
    requires focus and reacquisition first. If a focus response cannot
    prove continuity, no text is applied and the attempt returns false.

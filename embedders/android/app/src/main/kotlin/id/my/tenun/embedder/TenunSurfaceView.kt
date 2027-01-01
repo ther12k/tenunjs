@@ -152,8 +152,8 @@ class SceneHolder(private val beforeReplace: () -> Unit = {}) {
  * caller must return false with the incumbent scene, gesture, editor,
  * animator, semantics, and entries untouched. Only a prepared candidate
  * may cross the commit point, after which applying it cannot fail on
- * candidate data. Field reads keep the legacy `optString` coercion so
- * existing bundles keep their meaning.
+ * candidate data. A draft reset or a displayed caption must come from
+ * an explicit string, never from a missing-value default.
  */
 class LegacySceneCandidate private constructor(
     /** Rebuilt notes entries, in child order. */
@@ -180,26 +180,26 @@ class LegacySceneCandidate private constructor(
             var buttonLabel: String? = null
             var resetTitle = false
             var resetDetails = false
+            val seenFields = HashSet<String>()
             for (i in 0 until children.length()) {
                 val node = children.optJSONObject(i) ?: return null
-                when (node.optString("type")) {
+                val type = (node.opt("type") as? String)?.takeIf { it.isNotEmpty() } ?: return null
+                when (type) {
                     "input" -> {
-                        val value = node.optString("value")
-                        // The JS application clears its state only in
-                        // ADD_ENTRY, so an empty scene value against
-                        // non-empty local text means the entry was just
-                        // committed: clear the editing field at commit.
-                        when (node.optString("field")) {
-                            "title" -> if (value.isEmpty() && titleDisplayText.isNotEmpty()) resetTitle = true
-                            "details" -> if (value.isEmpty() && detailsDisplayText.isNotEmpty()) resetDetails = true
-                        }
+                        val field = (node.opt("field") as? String)?.takeIf { it.isNotEmpty() } ?: return null
+                        if (field != "title" && field != "details") continue
+                        if (!seenFields.add(field)) return null
+                        val value = node.opt("value") as? String ?: return null
+                        // Only an explicit empty string acknowledges ADD_ENTRY.
+                        if (field == "title") resetTitle = value.isEmpty() && titleDisplayText.isNotEmpty()
+                        if (field == "details") resetDetails = value.isEmpty() && detailsDisplayText.isNotEmpty()
                     }
                     "listItem" -> {
-                        val title = node.optString("title")
-                        val details = node.optString("details")
+                        val title = node.opt("title") as? String ?: return null
+                        val details = if (node.has("details")) node.opt("details") as? String ?: return null else ""
                         entries.add(if (details.isNotEmpty()) "$title - $details" else title)
                     }
-                    "button" -> buttonLabel = node.optString("text")
+                    "button" -> buttonLabel = node.opt("text") as? String ?: return null
                 }
             }
             return LegacySceneCandidate(entries, buttonLabel, resetTitle, resetDetails)
@@ -1491,6 +1491,17 @@ class TenunSurfaceView @JvmOverloads constructor(
         info.className = "android.view.View"
     }
 
+    private data class EditorViewport(
+        val width: Int, val height: Int, val scale: Float, val inset: Float,
+        val scrollY: Float, val regionScroll: Float?
+    )
+
+    private fun editorViewport(scene: DisplayListScene, node: SceneSemantics.Node) = EditorViewport(
+        width, height, dlScale, reservedBottomInset, scrollY,
+        scene.ops.filterIsInstance<DisplayListScene.Op.ScrollRegionOp>()
+            .singleOrNull { it.id == node.scroll }?.let(::regionOffset)
+    )
+
     private val accessibilityHost = object : AccessibilityHost {
         override val hostView: TenunSurfaceView get() = this@TenunSurfaceView
 
@@ -1519,6 +1530,7 @@ class TenunSurfaceView @JvmOverloads constructor(
             val owner = displaySceneEngine() ?: return false
             var editScene = scene
             var focusedToken = textInputSession.token()?.takeIf { it.id == node.id }
+            val viewport = if (focusedToken == null && scene.semantics?.ownerId == null) editorViewport(scene, node) else null
             if (focusedToken == null) {
                 val tapId = node.pressTapId ?: return false
                 val virtualId = semanticsBridgeState.virtualIdFor(node.id) ?: return false
@@ -1537,7 +1549,9 @@ class TenunSurfaceView @JvmOverloads constructor(
                 }) return false
             }
             val token = focusedToken ?: return false
-            if (transitionBlocksInput() || !sceneHolder.ownsScene(owner, editScene)) return false
+            if (transitionBlocksInput() || !sceneHolder.ownsScene(owner, editScene) ||
+                (viewport != null && viewport != editorViewport(editScene, node))
+            ) return false
             // ACTION_SET_TEXT is a full replacement by Android contract:
             // selection collapses to the end and no composition survives.
             val value = TextInputValue(text, TextInputSelection(text.length, text.length), null)

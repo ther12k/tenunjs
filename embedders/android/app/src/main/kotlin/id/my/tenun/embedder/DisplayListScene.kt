@@ -211,11 +211,14 @@ data class DisplayListScene(
 
     internal fun canStartOwnerlessTextEdit(target: SceneSemantics.Node): Boolean =
         semantics?.ownerId == null && target.canStartOwnerlessTextEdit() &&
-            editableInput(target.id)?.let { !it.focused } == true
+            editableInput(target)?.let { !it.focused } == true
 
-    private fun editableInput(id: String): TextInputDescriptor? = ops.asSequence().flatMap { op ->
-        if (op is Op.ScrollRegionOp) op.ops.asSequence() else sequenceOf(op)
-    }.filterIsInstance<Op.TextInputOp>().firstOrNull { it.input.id == id }?.input?.takeUnless { it.readOnly }
+    private fun editableInput(target: SceneSemantics.Node): TextInputDescriptor? {
+        val fieldOps = if (target.scroll == null) ops else ops.filterIsInstance<Op.ScrollRegionOp>()
+            .singleOrNull { it.id == target.scroll }?.ops ?: return null
+        return fieldOps.filterIsInstance<Op.TextInputOp>()
+            .firstOrNull { it.input.id == target.id }?.input?.takeUnless { it.readOnly }
+    }
 
     /**
      * Ownerless ACTION_SET_TEXT may finish the declared focus tap it just
@@ -231,19 +234,87 @@ data class DisplayListScene(
             background != previous.background || taps != previous.taps
         ) return false
 
-        val oldInput = previous.editableInput(target.id) ?: return false
+        val oldInput = previous.editableInput(target) ?: return false
         val newInput = focusedEditableInput()?.input ?: return false
         val oldFocus = previous.focusedEditableInput()?.input
         if (newInput.id != oldInput.id || newInput.revision != 0L ||
             newInput.sessionId == oldFocus?.sessionId ||
             newInput.copy(focused = false, sessionId = oldInput.sessionId, selection = oldInput.selection) != oldInput
         ) return false
-        // Another editor may lose focus. Non-editor semantics and all
-        // other exposed fields stay the same; focus paint ops can change.
-        return after.nodes == before.nodes.map {
-            if (it.role == "textfield") it.copy(focused = it.id == target.id) else it
+        // The complete semantic tree (including neighboring labels) must
+        // stay put. So must paint-only context, such as a record heading
+        // and the viewport that translates and clips the field.
+        if (after.nodes != before.nodes.map {
+            when {
+                it === target -> it.copy(focused = true)
+                it.role == "textfield" && it.id == oldFocus?.id -> it.copy(focused = false)
+                else -> it
+            }
+        }) return false
+        val focusIds = setOfNotNull(target.id, oldFocus?.id)
+        return focusPaintContext(ops, focusIds) == focusPaintContext(previous.ops, focusIds)
+    }
+
+    /** Keep the ordered paint tree, including the full geometry of each viewport. */
+    private fun focusPaintContext(ops: List<Op>, focusIds: Set<String>): List<Op> {
+        val fields = ops.filterIsInstance<Op.TextInputOp>().map { it.input }.filter { it.id in focusIds }
+        return ops.mapIndexedNotNull { index, op ->
+            when (op) {
+                is Op.ScrollRegionOp -> op.copy(ops = focusPaintContext(op.ops, focusIds))
+                is Op.TextInputOp -> if (op.input.id !in focusIds) op else Op.TextInputOp(op.input.copy(
+                    focused = false, sessionId = 0, revision = 0,
+                    selection = TextInputSelection(0, 0), composing = null
+                ))
+                is Op.LineOp -> {
+                    val field = (ops.getOrNull(index + 1) as? Op.TextInputOp)?.input
+                    if (field != null && field.id in focusIds && op.isEditorCaret(field)) null else op
+                }
+                is Op.RectOp -> if (rectIsFocusOutline(op.rect, fields)) {
+                    Op.RectOp(op.rect.copy(color = "", strokeWidth = 0f))
+                } else op
+                is Op.TextOp -> if (fields.any { op.text.isEditorLabel(it) }) {
+                    Op.TextOp(op.text.copy(color = ""))
+                } else op
+                else -> op
+            }
         }
     }
+
+    // Only the ordinary TextField chrome from placeTextField may differ.
+    // In particular, never drop fills or value glyphs just because they
+    // overlap a field: they might be paint-only context for another record.
+    private fun rectIsFocusOutline(rect: Rect, fields: List<TextInputDescriptor>): Boolean =
+        rect.stroked && (rect.strokeWidth == 1f || rect.strokeWidth == 2f) && fields.any {
+            rect.x == it.x && rect.y == it.y && rect.w == it.w && rect.h == it.h &&
+                it.matchesAnchor(rect.fixed, rect.anchor, rect.anchorSize)
+        }
+
+    private fun Text.isEditorLabel(field: TextInputDescriptor): Boolean {
+        val inset = minOf(12f, field.w / 2f)
+        val verticalInset = minOf(2f, field.h / 2f)
+        val bounds = clip ?: return false
+        return weight == 500 && text.isNotEmpty() && field.label.startsWith(text) &&
+            field.matchesAnchor(fixed, anchor, anchorSize) && x.near(field.x + inset) &&
+            y.near(field.y + minOf(field.h, 17f)) && size.near(minOf(12f, field.h / 3f)) &&
+            bounds.x.near(field.x + inset) && bounds.y.near(field.y + verticalInset) &&
+            bounds.w.near(field.w - 2 * inset) && bounds.h.near(field.h - 2 * verticalInset)
+    }
+
+    private fun Op.LineOp.isEditorCaret(field: TextInputDescriptor): Boolean {
+        val inset = minOf(12f, field.w / 2f)
+        val size = minOf(17f, field.h / 3f)
+        val baseline = field.y + minOf(field.h, if (field.label.isNotEmpty()) field.h * 0.72f else field.h / 2f + size * 0.36f)
+        return field.focused && field.selection.base == field.selection.extent &&
+            field.matchesAnchor(fixed, anchor, anchorSize) && strokeWidth == 1f &&
+            x1 == x2 && x1 in (field.x + inset)..(field.x + field.w - inset) &&
+            y1.near(maxOf(field.y, baseline - size)) && y2.near(minOf(field.y + field.h, baseline + 2f))
+    }
+
+    private fun TextInputDescriptor.matchesAnchor(fixed: Boolean, anchor: String?, anchorSize: Float?): Boolean =
+        this.fixed == fixed && this.anchor == anchor && this.anchorSize == anchorSize
+
+    // Paint and descriptor coordinates were rounded separately from JS doubles.
+    private fun Float.near(other: Float): Boolean = kotlin.math.abs(this - other) < 0.001f
 
     /** Hit region; [payloadJson] is sent back verbatim on dispatch. */
     data class Tap(
@@ -432,7 +503,9 @@ data class DisplayListScene(
                     background = root.optString("background", "#101014"),
                     ops = ops,
                     taps = taps,
-                    transition = parseTransition(root.optJSONObject("transition")),
+                    transition = if (root.isNull("transition")) null else parseTransition(
+                        root.optJSONObject("transition") ?: throw SceneContractException("scene.transition must be an object")
+                    ),
                     semantics = parseSemantics(root.optJSONObject("semantics")),
                     sceneGen = parseSceneGen(root)
                 )
@@ -477,12 +550,10 @@ data class DisplayListScene(
 
         /**
          * TN-169: the optional host-evaluated route transition block.
-         * Absent → null (pre-existing scenes unchanged); present-but-
-         * malformed → contract violation, the same fail-visible rule as
-         * every other declared field.
+         * Absent or null → no transition; a malformed declaration is a
+         * contract violation, not an ungated scene replacement.
          */
-        private fun parseTransition(block: JSONObject?): SceneTransition? {
-            if (block == null) return null
+        private fun parseTransition(block: JSONObject): SceneTransition {
             val kind = block.optString("kind")
             val direction = block.optString("direction")
             val durationMs = block.optDouble("durationMs", Double.NaN)

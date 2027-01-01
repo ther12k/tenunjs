@@ -214,6 +214,68 @@ class SceneAccessibilityBridgeTest {
     }
 
     @Test
+    fun ownerlessFocusKeepsTheViewportAndSurroundingRecordPaint() {
+        val field = node("title", role = "textfield", value = "Same", pressTapId = 0, scroll = "record")
+            .copy(x = 10f, y = 30f, w = 100f, h = 40f, pressIsFocus = true)
+        val input = TextInputDescriptor(
+            field.id, field.x, field.y, field.w, field.h, "Same", TextInputSelection(4, 4), null,
+            false, 0, 0, "text", "done", false, "Title"
+        )
+        val heading = DisplayListScene.Op.TextOp(DisplayListScene.Text(10f, 20f, "Record A", 14f, 500, "#ffffff"))
+        val region = DisplayListScene.Op.ScrollRegionOp("record", 20f, 100f, 200f, 120f, 220f,
+            listOf(heading, DisplayListScene.Op.TextInputOp(input)))
+        val before = DisplayListScene(320f, 480f, "#101014", listOf(region),
+            listOf(DisplayListScene.Tap(field.x, field.y, field.w, field.h, "tap", "{\"id\":0}", scroll = "record")),
+            semantics = SceneSemantics(listOf(field)))
+        val focused = region.copy(ops = listOf(heading,
+            DisplayListScene.Op.LineOp(50f, 45.466667f, 50f, 60.8f, "#ffffff", 1f),
+            DisplayListScene.Op.TextInputOp(input.copy(focused = true, sessionId = 1))))
+        val after = before.copy(ops = listOf(focused), semantics = SceneSemantics(listOf(field.copy(focused = true))))
+        val moved = after.copy(ops = listOf(focused.copy(y = 200f)))
+        val relabeled = after.copy(ops = listOf(focused.copy(ops = listOf(
+            heading.copy(text = heading.text.copy(text = "Record B"))) + focused.ops.drop(1))))
+        assertTrue("caret paint is not a rebind", after.isOwnerlessFocusResponseTo(before, field))
+        assertFalse("same local field in a moved viewport is not continuity", moved.isOwnerlessFocusResponseTo(before, field))
+        assertFalse("paint-only record label changed", relabeled.isOwnerlessFocusResponseTo(before, field))
+        val resized = after.copy(ops = listOf(focused.copy(h = 80f)))
+        assertFalse("viewport clip changed", resized.isOwnerlessFocusResponseTo(before, field))
+        val reanchored = heading.copy(text = heading.text.copy(fixed = true, anchor = "bottom", anchorSize = 15f))
+        val anchored = after.copy(ops = listOf(focused.copy(ops = listOf(reanchored) + focused.ops.drop(1))))
+        assertFalse("paint anchor changed", anchored.isOwnerlessFocusResponseTo(before, field))
+        assertFalse("region identity changed", after.copy(ops = listOf(focused.copy(id = "other-record")))
+            .isOwnerlessFocusResponseTo(before, field))
+        assertFalse("descriptor left its enclosing viewport", after.copy(ops = listOf(
+            focused.copy(ops = focused.ops.dropLast(1)), focused.ops.last()
+        )).isOwnerlessFocusResponseTo(before, field))
+        assertFalse("duplicate scroll tags cannot identify one viewport", before.copy(ops = listOf(region,
+            region.copy(ops = emptyList()))).canStartOwnerlessTextEdit(field))
+    }
+
+    @Test
+    fun ownerlessFocusDoesNotHidePaintOnlyChangesInsideTheFieldBounds() {
+        val field = node("title", role = "textfield", value = "Record AB", pressTapId = 0)
+            .copy(x = 10f, y = 30f, w = 100f, h = 40f, pressIsFocus = true)
+        val input = TextInputDescriptor(field.id, field.x, field.y, field.w, field.h, "Record AB",
+            TextInputSelection(9, 9), null, false, 0, 0, "text", "done", false, "Title")
+        val text = DisplayListScene.Op.TextOp(DisplayListScene.Text(22f, 60f, "Record A", 14f, 400, "#ffffff",
+            clip = DisplayListScene.Clip(22f, 32f, 76f, 36f)))
+        val fill = DisplayListScene.Op.RectOp(
+            DisplayListScene.Rect(22f, 38f, 32f, 12f, 0f, "#123456", false, 0f, null, 0f))
+        val rule = DisplayListScene.Op.LineOp(23f, 34f, 55f, 34f, "#ffffff", 1f)
+        val before = DisplayListScene(320f, 480f, "#101014", listOf(text, fill, rule, DisplayListScene.Op.TextInputOp(input)),
+            emptyList(), semantics = SceneSemantics(listOf(field)))
+        val after = before.copy(ops = before.ops.dropLast(1) + DisplayListScene.Op.TextInputOp(input.copy(focused = true, sessionId = 1)),
+            semantics = SceneSemantics(listOf(field.copy(focused = true))))
+        assertTrue(after.isOwnerlessFocusResponseTo(before, field))
+        assertFalse("clipped value paint must not disappear", after.copy(ops = after.ops.drop(1))
+            .isOwnerlessFocusResponseTo(before, field))
+        assertFalse("record highlight changed", after.copy(ops = after.ops.filterNot { it == fill })
+            .isOwnerlessFocusResponseTo(before, field))
+        assertFalse("an ordinary line is not a caret", after.copy(ops = after.ops.filterNot { it == rule })
+            .isOwnerlessFocusResponseTo(before, field))
+    }
+
+    @Test
     fun missingOwnerCannotProveContinuityEvenWithTheSameNamedButton() {
         val state = SemanticsBridgeState()
         val action = node("go", role = "button", label = "Go", pressTapId = 0)

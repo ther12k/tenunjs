@@ -399,6 +399,11 @@ class TenunSurfaceViewTest {
             """{ "root": { "children": [ "oops" ] } }""",
             """{ "root": { "children": [ 42 ] } }""",
             """{ "root": { "children": [ null ] } }""",
+            """{ "root": { "children": [ {} ] } }""",
+            """{ "root": { "children": [ {"type":"input","value":""} ] } }""",
+            """{ "root": { "children": [ {"type":"button"} ] } }""",
+            """{ "root": { "children": [ {"type":"listItem","title":null} ] } }""",
+            """{ "root": { "children": [ {"type":"listItem","title":"A","details":false} ] } }""",
             """{ "root": { "children": [
               { "type": "listItem", "title": "Kept?", "details": "" },
               { "type": "button", "text": "Partial" },
@@ -411,6 +416,24 @@ class TenunSurfaceViewTest {
                 LegacySceneCandidate.prepare(scene, "local title", "local details")
             )
         }
+    }
+
+    @Test
+    fun legacyInputResetRequiresAnExplicitEmptyString() {
+        fun candidate(field: String, inputFields: String) = LegacySceneCandidate.prepare(
+            """{"root":{"children":[{"type":"listItem","title":"Existing note"},
+                {"type":"input","field":"$field"$inputFields}]}}""", "local title", "local details"
+        )
+        for (field in listOf("title", "details")) {
+            for (fields in listOf("", ",\"value\":null", ",\"value\":false", ",\"value\":[]")) {
+                assertNull("invalid $field value must reject the whole candidate: $fields", candidate(field, fields))
+            }
+            val clear = candidate(field, ",\"value\":\"\"")!!
+            assertEquals(field == "title", clear.resetTitle)
+            assertEquals(field == "details", clear.resetDetails)
+            assertEquals(listOf("Existing note"), clear.entries)
+        }
+        assertNull(candidate("title", ""","value":""}, {"type":"input","field":"title","value":"draft""""))
     }
 
     @Test

@@ -494,6 +494,15 @@ int main(int argc, char** argv) {
   CHECK(strstr(scene2, "\"value\":\"Milk, eggs, and bread\"") != NULL, "Details updated in scene by JS");
   free(scene2);
 
+  char* missing_title = tenun_android_engine_dispatch(engine, "SET_FIELD", "{\"field\":\"title\"}");
+  CHECK(missing_title && strstr(missing_title, "\"value\":\"Buy Groceries\"") != NULL,
+        "SET_FIELD without value preserves the title draft");
+  free(missing_title);
+  char* invalid_details = tenun_android_engine_dispatch(engine, "SET_FIELD", "{\"field\":\"details\",\"value\":false}");
+  CHECK(invalid_details && strstr(invalid_details, "\"value\":\"Milk, eggs, and bread\"") != NULL,
+        "SET_FIELD with invalid value preserves the details draft");
+  free(invalid_details);
+
   // 7. Dispatch button tap: ADD_ENTRY (executed by real JS controller)
   char* scene3 = tenun_android_engine_dispatch(engine, "ADD_ENTRY", "{}");
   CHECK(scene3 != NULL, "Dispatched ADD_ENTRY action to JS");
