@@ -218,6 +218,46 @@ describe("ApplicationRuntime — execution contract", () => {
       expect(second.exportState().states.cart).toEqual({ cart: { items: [{ quantity: 0 }] } });
     });
 
+    test("copies 25,000-deep nested plain records without overflowing the stack", () => {
+      // Regression (PR #300 fix-forward, issue #336): the snapshot copy used
+      // to recurse once per nesting level. Build, restore, export, and check
+      // the chain iteratively so only the copy itself is under test.
+      const depth = 25_000;
+      type DeepState = { count: number; next: DeepState | null };
+      let state: DeepState = { count: depth, next: null };
+      for (let level = depth - 1; level >= 0; level--) {
+        state = { count: level, next: state };
+      }
+
+      const runtime = makeRuntime();
+      runtime.restore({ states: { counter: state }, stateSchema: APPLICATION_STATE_SCHEMA });
+      const exported = runtime.exportState().states.counter as DeepState;
+
+      expect(exported).not.toBe(state);
+      let source: DeepState | null = state;
+      let copied: DeepState | null = exported;
+      for (let level = 0; level <= depth; level++) {
+        expect(copied).not.toBeNull();
+        expect(copied).not.toBe(source);
+        expect(copied!.count).toBe(level);
+        source = source!.next;
+        copied = copied!.next;
+      }
+      expect(source).toBeNull();
+      expect(copied).toBeNull();
+
+      // Detachment holds at the deepest level, in both directions.
+      let deepestSource = state;
+      while (deepestSource.next !== null) deepestSource = deepestSource.next;
+      let deepestCopy = exported;
+      while (deepestCopy.next !== null) deepestCopy = deepestCopy.next;
+      deepestSource.count = -1;
+      expect(deepestCopy.count).toBe(depth);
+      deepestCopy.count = -2;
+      expect(deepestSource.count).toBe(-1);
+      expect((runtime.exportState().states.counter as DeepState).count).toBe(0);
+    });
+
     test("copies cycles and shared references across distinct routes with the same screen name", () => {
       const runtime = makeRuntime({}, { alias: counterScreen() });
       const items: unknown[] = [];
